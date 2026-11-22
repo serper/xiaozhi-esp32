@@ -69,6 +69,9 @@ class StartupWakeWordHintTests(unittest.TestCase):
             #define ESP_LOGW(...) ((void)0)
             #define ESP_LOGE(...) ((void)0)
             #define ESP_ERROR_CHECK(call) assert((call) == 0)
+            // Flag-off expansion of the 2K.5 screen-model macros of application.cc.
+            #define SPUC_UI(display) (display)
+            #define SPUC_UI_FLUSH() ((void)0)
             constexpr uint32_t MAIN_EVENT_STATE_CHANGED = 1 << 12;
             constexpr uint32_t MAIN_EVENT_STARTUP_HINT_TIMEOUT = 1 << 14;
             uint32_t xEventGroupGetBits(const uint32_t* events) { return *events; }
