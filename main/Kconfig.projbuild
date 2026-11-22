@@ -466,6 +466,9 @@ choice BOARD_TYPE
     config BOARD_TYPE_SPOTPEAR_ESP32_S3_1_54_MUMA
         bool "Spotpear ESP32-S3 1.54 MUMA"
         depends on IDF_TARGET_ESP32S3
+    config BOARD_TYPE_SPUC_S3_N16R8_DUALMIC_ST7789
+        bool "SPuC ESP32-S3 N16R8 DualMic ST7789"
+        depends on IDF_TARGET_ESP32S3
     config BOARD_TYPE_SURFER_C3_1_14TFT
         bool "Surfer C3 1.14-inch TFT"
         depends on IDF_TARGET_ESP32C3
@@ -773,6 +776,22 @@ menu "Ethernet Configuration"
 
 endmenu
 
+config SPUC_AUDIO_DIAGNOSTICS
+    bool "SPuC S3: temporary capture diagnostics"
+    depends on BOARD_TYPE_SPUC_S3_N16R8_DUALMIC_ST7789
+    default y
+    help
+        Report bounded capture counters every five seconds from the low-priority
+        FreeRTOS timer task. No UART logging from the input task or DMA ISR.
+
+config SPUC_LCD_DIAGNOSTIC
+    bool "SPuC S3: direct LCD RGB pattern before LVGL"
+    depends on BOARD_TYPE_SPUC_S3_N16R8_DUALMIC_ST7789
+    default n
+    help
+        Draw a direct RGB565 pattern with a white outline and hold it for three
+        seconds during boot, before starting LVGL or audio. No GPIO changes.
+
 choice ESP32_S3_LCD_EV_BOARD_VERSION
     depends on BOARD_TYPE_ESP32_S3_LCD_EV_BOARD
     prompt "EV_BOARD Type"
@@ -1068,7 +1087,7 @@ config USE_AUDIO_PROCESSOR
 config USE_DEVICE_AEC
     bool "Enable Device-Side AEC"
     default n
-        depends on USE_AUDIO_PROCESSOR && (BOARD_TYPE_ESP32_S3_BOX_3 || BOARD_TYPE_ESP32_S3_BOX || BOARD_TYPE_ESP32_S3_BOX_LITE \
+        depends on USE_AUDIO_PROCESSOR && (BOARD_TYPE_SPUC_S3_N16R8_DUALMIC_ST7789 || BOARD_TYPE_ESP32_S3_BOX_3 || BOARD_TYPE_ESP32_S3_BOX || BOARD_TYPE_ESP32_S3_BOX_LITE \
         || BOARD_TYPE_LICHUANG_DEV_S3 || BOARD_TYPE_RYMCU_BIGSMART || BOARD_TYPE_ESP32_S3_KORVO_2_V3 || BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_AMOLED_1_75|| BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_AMOLED_1_75C || BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_LCD_1_83\
         || BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_AMOLED_2_06 || BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_AMOLED_2_16 || BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_LCD_4B || BOARD_TYPE_WAVESHARE_ESP32_P4_WIFI6_TOUCH_LCD_4B || BOARD_TYPE_WAVESHARE_ESP32_P4_WIFI6_TOUCH_LCD_4_3 || BOARD_TYPE_WAVESHARE_ESP32_P4_WIFI6_TOUCH_LCD_5 \
         || BOARD_TYPE_WAVESHARE_ESP32_P4_WIFI6_TOUCH_LCD_7B || BOARD_TYPE_CHD_ESP32S3_BOX \
@@ -1246,3 +1265,247 @@ menu "TAIJIPAI_S3_CONFIG"
 endmenu
 
 endmenu
+
+config SPUC_LATENCY_DIAGNOSTICS
+    bool "SPuC latency diagnostic windows"
+    depends on BOARD_TYPE_SPUC_S3_N16R8_DUALMIC_ST7789
+    default n
+
+config SPUC_ROW_DIAGNOSTIC
+    bool "SPuC direct row diagnostic sequence before LVGL"
+    depends on SPUC_LCD_DIAGNOSTIC
+    default n
+
+config SPUC_ASYNC_CAPTURE
+    bool "SPuC bounded asynchronous MMR ingest"
+    depends on BOARD_TYPE_SPUC_S3_N16R8_DUALMIC_ST7789
+    default y
+
+config SPUC_AFE_FETCH_GATE
+    bool "SPuC feed-driven bounded fetch"
+    depends on SPUC_ASYNC_CAPTURE
+    default n
+
+config SPUC_TX_TRACE
+    bool "SPuC bounded TX/RX transition trace"
+    depends on BOARD_TYPE_SPUC_S3_N16R8_DUALMIC_ST7789
+    default n
+
+config SPUC_SCHED_DIAGNOSTICS
+    bool "SPuC targeted scheduling and triggered audio recorder"
+    depends on BOARD_TYPE_SPUC_S3_N16R8_DUALMIC_ST7789 && SPUC_ASYNC_CAPTURE
+    depends on !SPUC_LATENCY_DIAGNOSTICS && !SPUC_TX_TRACE
+    depends on !FREERTOS_SMP && !ESP_TRACE_ENABLE
+    select FREERTOS_USE_TRACE_FACILITY
+    select FREERTOS_USE_STATS_FORMATTING_FUNCTIONS
+    select FREERTOS_VTASKLIST_INCLUDE_COREID
+    default n
+    help
+        Experimental IDF 6.0.x kernel switch accounting and bounded one-shot
+        audio recorder. No priorities, audio buffers or affinities are changed.
+
+config SPUC_OPUS_AFFINITY_PROBE
+    bool "SPuC G-O bounded Opus affinity boundaries"
+    depends on BOARD_TYPE_SPUC_S3_N16R8_DUALMIC_ST7789 && SPUC_ASYNC_CAPTURE
+    depends on SPUC_TX_TRACE && !SPUC_AFE_FETCH_GATE
+    depends on !SPUC_SCHED_DIAGNOSTICS && !SPUC_LATENCY_DIAGNOSTICS && !FREERTOS_SMP
+    default n
+    help
+        One-shot integer-only boundary samples from the Opus worker.
+        Uses the existing diagnostics timer; no scheduler hooks or task inventory.
+
+config SPUC_LCD_SUPPRESS_REFRESH
+    bool "SPuC 2I suppress LVGL SPI refresh (B baseline experiment)"
+    depends on BOARD_TYPE_SPUC_S3_N16R8_DUALMIC_ST7789 && SPUC_ASYNC_CAPTURE
+    depends on SPUC_TX_TRACE && !SPUC_AFE_FETCH_GATE
+    depends on !SPUC_SCHED_DIAGNOSTICS && !SPUC_OPUS_AFFINITY_PROBE && !SPUC_LATENCY_DIAGNOSTICS
+    depends on !SPUC_LCD_DIAGNOSTIC && !SPUC_ROW_DIAGNOSTIC
+    default n
+    help
+        Preserve LVGL rendering, buffer, timers and mutex. Drain real startup
+        transfers, then complete each flush without submitting pixels to SPI.
+        The panel keeps its last startup image; this does not disable LVGL.
+
+config SPUC_BOOT_WIFI_CONFIG
+    bool "SPuC long press of BOOT opens the Wi-Fi configuration portal"
+    depends on BOARD_TYPE_SPUC_S3_N16R8_DUALMIC_ST7789 && USE_HOTSPOT_WIFI_PROVISIONING
+    default n
+    help
+        Holding BOOT (GPIO0) hands over to the existing WifiBoard portal procedure.
+        Saved Wi-Fi credentials, activation and OTA data are not erased. Short
+        presses are ignored. Does not touch audio, LCD, SPI, priorities or affinity.
+
+config SPUC_BOOT_WIFI_CONFIG_HOLD_MS
+    int "BOOT hold time in milliseconds"
+    depends on SPUC_BOOT_WIFI_CONFIG
+    range 3000 15000
+    default 5000
+
+config SPUC_BOOT_WIFI_CONFIG_TIMEOUT_S
+    int "Seconds before an unattended portal is closed and the saved Wi-Fi is retried (0 = never)"
+    depends on SPUC_BOOT_WIFI_CONFIG
+    range 0 3600
+    default 600
+
+config SPUC_BOOT_WIFI_CONFIG_SYNC_CLOSE
+    bool "Enter the portal only after the audio session and protocol are verifiably closed"
+    depends on SPUC_BOOT_WIFI_CONFIG
+    default n
+    help
+        Replaces the fixed one-second wait of WifiBoard::EnterWifiConfigMode() by
+        confirmations from the main task: close the audio session, release the protocol,
+        then start the portal. A failed close cancels the request without destroying
+        anything. Saved Wi-Fi credentials and other NVS data are never touched.
+
+config SPUC_AFE_FETCH_CREDITS
+    bool "SPuC credit-driven AFE fetch (no fetch calls without expected results)"
+    depends on BOARD_TYPE_SPUC_S3_N16R8_DUALMIC_ST7789 && SPUC_ASYNC_CAPTURE
+    depends on !SPUC_AFE_FETCH_GATE && !SPUC_SCHED_DIAGNOSTICS && !SPUC_LATENCY_DIAGNOSTICS
+    default n
+    help
+        ProcessingTask calls afe fetch_with_delay() only while chunks written by an
+        accepted feed() are readable (credits), with a 20 ms guard timeout, and otherwise
+        sleeps on an event that the feeder, reset and control paths signal. Removes the
+        "Ringbuffer of AFE is empty" warning produced by every unproductive poll. Sizes,
+        rates and AFE algorithms are unchanged.
+
+config SPUC_MAIN_LVGL_NONBLOCKING
+    bool "SPuC 2K.3: main task never waits long for the LVGL lock"
+    depends on BOARD_TYPE_SPUC_S3_N16R8_DUALMIC_ST7789
+    default n
+    help
+        State transitions run their audio work (voice processing, wake word, decoder reset)
+        before any screen update, and take the LVGL lock with a bounded timeout. Screen work
+        that cannot get the lock is coalesced (latest state only) and retried without
+        blocking on the next clock tick; the clock tick itself never waits for the lock. A
+        long LVGL render can no longer hold the main task (priority 10) and, as observed in
+        2K.2-diag (attributed to mutex priority inheritance, not proven), the audio tasks.
+        Priorities, affinities, SPI, LVGL and audio parameters are unchanged.
+
+config SPUC_MAIN_LVGL_TRANSITION_TIMEOUT_MS
+    int "SPuC 2K.3: LVGL lock timeout for state-transition screen updates (ms)"
+    depends on SPUC_MAIN_LVGL_NONBLOCKING
+    range 1 100
+    default 10
+    help
+        At FREERTOS_HZ=100 the default waits at most until the next tick (10 ms).
+
+config SPUC_MAIN_LVGL_UI_APPLY
+    bool "SPuC 2K.4: postponed screen work is drawn by the LVGL task"
+    depends on SPUC_MAIN_LVGL_NONBLOCKING
+    default n
+    help
+        2K.3 retries postponed state visuals only with a non-blocking try on the 1 Hz tick;
+        while LVGL renders almost continuously that try keeps failing (up to 24 s observed).
+        With this option the latest requested state visuals are kept in atomics and drawn by
+        a 50 ms LVGL timer, i.e. by the LVGL task between frames while it already holds the
+        lock, so nobody waits for the lock. Newer screen writes from the main task (subtitles,
+        emotions, alerts) first draw the still-pending visuals under their own lock, keeping
+        the original order. Priorities, affinities, SPI, LVGL and audio parameters unchanged.
+
+config SPUC_MAIN_LVGL_UI_CONTENT
+    bool "SPuC 2K.5: subtitles, emotions, alerts and messages never wait for LVGL"
+    depends on SPUC_MAIN_LVGL_UI_APPLY && USE_DEFAULT_MESSAGE_STYLE
+    default n
+    help
+        The main-task screen writes of a session (STT/TTS subtitles, emotions, alerts,
+        custom/system messages, notification subtitles, the startup hint and the AEC mode
+        notification) and the 2K.4 state visuals go into a latest-value screen model
+        (one status/notification, one emotion, one chat line; an alert is kept on screen for
+        at least one frame by a second batch). Writers never take the LVGL lock; the model is
+        drawn by the 2K.4 LVGL timer or a non-blocking try. Writes of an ended session are
+        dropped. Requires the default message style (single chat line). Priorities,
+        affinities, SPI, LVGL and audio parameters unchanged.
+
+config SPUC_DIAG_2K6
+    bool "SPuC 2K.6d-diag: timeline around slow or lossy Speaking closes"
+    depends on SPUC_MAIN_LVGL_UI_CONTENT && SPUC_DIAG_2K2
+    depends on !SPUC_SCHED_DIAGNOSTICS && !FREERTOS_SMP
+    default n
+    help
+        Diagnostic profile only, on top of 2K.5. Task-context probes only by default: AFE
+        reset request (origin and audio_afe state) / busy / served, audio_afe code-region
+        markers (kAfeActive wait, credit wait, vendor fetch), LVGL refresh and flush-wait
+        boundaries, ingress waits for a pending reset, MMR drops and device state transitions
+        go into a fixed ring in internal RAM. The ring is frozen (after a 120 ms / 192-event
+        post-roll) by an AFE reset whose oldest request came from a session close from
+        Speaking and that is served later than the trigger, or (DROP_TRIGGER) by an MMR drop
+        while such a reset is pending or within 2 s of the close. Each frozen capture is dumped exactly once at priority 0, after 2 s of
+        Idle, at most 40 lines/s; once the budget is spent recording stops for good. Two 5 s
+        lines add affinities, effective priorities, reset origins, stack high-water marks and
+        heap figures. No priorities, affinities, stacks, AFE, LVGL or SPI parameters change.
+
+config SPUC_DIAG_2K6_KERNEL_HOOKS
+    bool "SPuC 2K.6d-diag stage 2: FreeRTOS trace hooks (2K.6 set only)"
+    depends on SPUC_DIAG_2K6
+    default n
+    help
+        Adds the 2K.6 kernel trace hook set (task switch-in with effective priority, Ready,
+        blocking on queue receive / event group / delay / notify, mutex priority inheritance
+        and failed mutex takes) so that the analyzer can tell Running/Ready/Blocked apart.
+        The 2K.6b additions (suspend/resume, queue send/peek, delay-until) do not exist any
+        more. Enable only after stage 1 (this option off) has run without scheduler faults.
+
+config SPUC_DIAG_2K6_RING_EVENTS
+    int "SPuC 2K.6d-diag: ring capacity (events, 12 B each, internal RAM)"
+    depends on SPUC_DIAG_2K6
+    range 256 1536
+    default 1024
+
+config SPUC_DIAG_2K6_TRIGGER_MS
+    int "SPuC 2K.6d-diag: close-reset latency that starts the post-roll (ms)"
+    depends on SPUC_DIAG_2K6
+    range 50 1000
+    default 120
+
+config SPUC_DIAG_2K6_DROP_TRIGGER
+    bool "SPuC 2K.6d-diag: also trigger on an MMR drop that belongs to a close"
+    depends on SPUC_DIAG_2K6
+    default y
+
+config SPUC_DIAG_2K6_MAX_DUMPS
+    int "SPuC 2K.6d-diag: captures dumped per boot"
+    depends on SPUC_DIAG_2K6
+    range 1 8
+    default 3
+
+config SPUC_DIAG_2K2
+    bool "SPuC 2K.2-diag: lightweight timing counters (no behaviour change)"
+    depends on SPUC_AFE_FETCH_CREDITS && SPUC_AUDIO_DIAGNOSTICS
+    depends on FREERTOS_GENERATE_RUN_TIME_STATS && FREERTOS_USE_TRACE_FACILITY
+    default n
+    help
+        Diagnostic profile only. Records per-window maxima (with timestamps) of AFE
+        ingress waits, vendor AFE calls, main-task close/state handling, LVGL lock waits,
+        Opus encode/decode, encode/decode queue events, UDP arrival gaps/sequence jumps
+        and playback write cadence, plus per-task CPU shares. Updates are relaxed atomics
+        (no mutex, no allocation, no per-event log); a priority-0 task prints six lines
+        every five seconds. Priorities, affinities, queues, SPI, Opus and AFE parameters
+        are unchanged.
+
+config SPUC_DIAG_OPUS_PLACEMENT
+    bool "SPuC 2K.6e-opus-obs: opus_codec affinity/core placement and decoder lock wait"
+    depends on SPUC_DIAG_2K2 && SPUC_OPUS_AFFINITY_PROBE && !SPUC_DIAG_2K6
+    default n
+    help
+        Observation only, on top of 2K.5 + D2K2 + the G-O probe. At the boundaries of its own
+        decode, encode and output-resampler open, opus_codec publishes its affinity (plain
+        read of its own TCB) and the core it ran on into relaxed atomics; it also records the
+        first affinity change (operation, time, affinity/core before and after), the first
+        resampler open bracket and the decoder_mutex_ wait. The D2K2 reporter prints one
+        extra "opusp" line every five seconds. No task handle is queried from another task;
+        no lock, log, allocation or floating point on the audio path; no priorities,
+        affinities, queues or audio parameters change.
+
+config SPUC_OPUS_PIN_CORE1
+    bool "SPuC 2K.6f: create opus_codec with explicit affinity to core 1"
+    depends on BOARD_TYPE_SPUC_S3_N16R8_DUALMIC_ST7789 && !FREERTOS_UNICORE
+    default n
+    help
+        Experimental. opus_codec is created with xTaskCreatePinnedToCore(..., 1) instead of
+        xTaskCreate() (no affinity). Name, stack size, priority (2), entry point and creation
+        order are unchanged; no other task changes affinity. Without affinity the kernel pins
+        the task to the core it runs on at its first FPU use (output resampler open); 2K.6e
+        measured choppy playback when that core was 0. A creation failure is logged; as
+        before, there is no retry and the task is absent.
+

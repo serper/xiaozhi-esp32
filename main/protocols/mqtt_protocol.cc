@@ -12,6 +12,9 @@
 #include <cstring>
 #include <system_error>
 #include "assets/lang_config.h"
+#if CONFIG_SPUC_DIAG_2K2
+#include "audio/diag_2k2.h"
+#endif
 
 #define TAG "MQTT"
 
@@ -266,7 +269,15 @@ void MqttProtocol::CloseAudioChannel(bool send_goodbye) {
         }
         udp = std::move(udp_);
     }
+#if CONFIG_SPUC_DIAG_2K2
+    {
+        // Destroying the socket waits for its receive task to exit.
+        diag2k2::Op diag_udp_close(diag2k2::g.udp_close, false);
+        udp.reset();
+    }
+#else
     udp.reset();
+#endif
 
     ESP_LOGI(TAG, "Closing audio channel, send_goodbye: %d", send_goodbye);
 
@@ -304,6 +315,10 @@ bool MqttProtocol::OpenAudioChannel() {
         previous_udp = std::move(udp_);
     }
     previous_udp.reset();
+#if CONFIG_SPUC_DIAG_2K2
+    // The previous receive task has exited; the next one starts a fresh arrival history.
+    diag_rx_ = {};
+#endif
     if (probe_timer_ != nullptr) {
         esp_timer_stop(probe_timer_);
     }
@@ -380,15 +395,27 @@ bool MqttProtocol::OpenAudioChannel() {
                      static_cast<unsigned>(payload_len), data.size() - kAudioHeaderSize);
             return;
         }
+#if CONFIG_SPUC_DIAG_2K2
+        diag2k2::Op diag_process(diag2k2::g.udp_process, true);
+        const int64_t diag_arrival = diag_process.start_us();
+        diag_rx_.Arrival(diag_arrival);
+#endif
 
         {
             std::lock_guard<std::mutex> lock(channel_mutex_);
             if (sequence <= remote_sequence_) {
+#if CONFIG_SPUC_DIAG_2K2
+                diag2k2::g.udp_old.Hit(diag_arrival);
+#endif
                 ESP_LOGW(TAG, "Received duplicate/old audio sequence: %lu, last: %lu", sequence,
                          remote_sequence_);
                 return;
             }
             if (sequence != remote_sequence_ + 1) {
+#if CONFIG_SPUC_DIAG_2K2
+                if (remote_sequence_ != 0)
+                    diag2k2::g.udp_jump.Hit(diag_arrival, sequence - remote_sequence_ - 1);
+#endif
                 ESP_LOGW(TAG, "Received audio packet with wrong sequence: %lu, expected: %lu",
                          sequence, remote_sequence_ + 1);
             }

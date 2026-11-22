@@ -1,16 +1,26 @@
 #include "application.h"
 #include "assets.h"
 #include "assets/lang_config.h"
+#include "audio/latency_trace.h"
+#include "audio/scheduling_trace.h"
+#include "audio/stream_trace.h"
 #include "audio_codec.h"
 #include "board.h"
 #include "cjson_utils.h"
 #include "display.h"
 #include "mcp_server.h"
 #include "mqtt_protocol.h"
+#include "session_close.h"
 #include "settings.h"
 #include "system_info.h"
 #include "text_glyph_payload.h"
 #include "websocket_protocol.h"
+#if CONFIG_SPUC_DIAG_2K2
+#include "audio/diag_2k2.h"
+#endif
+#if CONFIG_SPUC_DIAG_2K6
+#include "audio/diag_2k6.h"
+#endif
 
 #include <driver/gpio.h>
 #include <esp_log.h>
@@ -21,6 +31,48 @@
 #include <limits>
 
 #define TAG "Application"
+
+#if CONFIG_SPUC_MAIN_LVGL_UI_CONTENT
+// 2K.5: session screen writes go to the screen model (never the LVGL lock), followed by a
+// non-blocking draw attempt; the model keeps the order, so the 2K.4 guard is not needed.
+// SPUC_UI_SESSION captures, in the protocol callback, the session the content belongs to.
+#define SPUC_VISUAL_ORDER() ((void)0)
+#define SPUC_UI(display) ((void)(display), &Application::GetInstance().screen_)
+#define SPUC_UI_FLUSH() Application::GetInstance().FlushScreen()
+#define SPUC_UI_SESSION , spuc_session = Application::GetInstance().visual_session_.load()
+#define SPUC_UI_SESSION_CHECK()                                         \
+    if (!Application::GetInstance().VisualSessionCurrent(spuc_session)) \
+    return
+#elif CONFIG_SPUC_MAIN_LVGL_UI_APPLY
+#include <optional>
+// 2K.4: keeps the original order of screen writes. If state visuals are still pending when the
+// main task writes newer content (subtitles, emotions, alerts), they are drawn first, under the
+// same lock as that write, so a late "neutral" or ClearChatMessages() can never overwrite it.
+// Waits for the lock exactly as the following write would; with nothing pending it does
+// nothing at all.
+class Application::VisualOrderGuard {
+public:
+    explicit VisualOrderGuard(Application& app) {
+        if (app.VisualsPending()) {
+            lock_.emplace(Board::GetInstance().GetDisplay());
+            app.ApplyPendingVisuals();
+        }
+    }
+
+private:
+    std::optional<DisplayLockGuard> lock_;
+};
+#define SPUC_VISUAL_ORDER() \
+    Application::VisualOrderGuard spuc_visual_order(Application::GetInstance())
+#else
+#define SPUC_VISUAL_ORDER() ((void)0)
+#endif
+#if !CONFIG_SPUC_MAIN_LVGL_UI_CONTENT
+#define SPUC_UI(display) (display)
+#define SPUC_UI_FLUSH() ((void)0)
+#define SPUC_UI_SESSION
+#define SPUC_UI_SESSION_CHECK() ((void)0)
+#endif
 
 Application::Application() : notify_player_(audio_service_) {
     event_group_ = xEventGroupCreate();
@@ -61,7 +113,23 @@ Application::~Application() {
     vEventGroupDelete(event_group_);
 }
 
-bool Application::SetDeviceState(DeviceState state) { return state_machine_.TransitionTo(state); }
+bool Application::SetDeviceState(DeviceState state) {
+    bool ok = state_machine_.TransitionTo(state);
+#if CONFIG_SPUC_LATENCY_DIAGNOSTICS
+    if (ok)
+        audio_trace::State(static_cast<unsigned>(state));
+#endif
+
+#if CONFIG_SPUC_TX_TRACE
+    if (ok)
+        stream_trace::StateChanged(static_cast<unsigned>(state));
+#endif
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+    if (ok)
+        scheduling_trace::SetState(static_cast<unsigned>(state));
+#endif
+    return ok;
+}
 
 void Application::Initialize() {
     auto& board = Board::GetInstance();
@@ -70,6 +138,9 @@ void Application::Initialize() {
     // Setup the display
     auto display = board.GetDisplay();
     display->SetupUI();
+#if CONFIG_SPUC_MAIN_LVGL_UI_APPLY
+    display->SetUiTaskHook([this]() { ApplyPendingVisuals(); });
+#endif
     // Print board name/version info
     display->SetChatMessage("system", SystemInfo::GetUserAgent().c_str());
 
@@ -109,6 +180,11 @@ void Application::Initialize() {
 
     // Add state change listeners
     state_machine_.AddStateChangeListener([this](DeviceState old_state, DeviceState new_state) {
+#if CONFIG_SPUC_DIAG_2K6
+        // Reset-origin context for the 2K.6b capture trigger (diagnostic only). Runs inside
+        // TransitionTo(), before any reset request of the new state can be made.
+        diag2k6::OnDeviceState(static_cast<int>(old_state), static_cast<int>(new_state));
+#endif
         xEventGroupSetBits(event_group_, MAIN_EVENT_STATE_CHANGED);
     });
 
@@ -229,6 +305,9 @@ void Application::Run() {
         }
 
         if (bits & MAIN_EVENT_STATE_CHANGED) {
+#if CONFIG_SPUC_DIAG_2K2
+            diag2k2::Op diag_state(diag2k2::g.state_event, false, uint32_t(GetDeviceState()));
+#endif
             HandleStateChangedEvent();
         }
 
@@ -290,12 +369,21 @@ void Application::Run() {
             std::unique_lock<std::mutex> lock(mutex_);
             auto tasks = std::move(main_tasks_);
             lock.unlock();
+#if CONFIG_SPUC_DIAG_2K2
+            diag2k2::Op diag_batch(diag2k2::g.schedule_batch, false, uint32_t(tasks.size()));
+#endif
             for (auto& task : tasks) {
                 task();
             }
         }
 
         if (bits & MAIN_EVENT_CLOCK_TICK) {
+#if CONFIG_SPUC_DIAG_2K2
+            diag2k2::Op diag_tick(diag2k2::g.clock_tick, false);
+#endif
+#if CONFIG_SPUC_MAIN_LVGL_NONBLOCKING
+            HandleClockTick();
+#else
             clock_ticks_++;
             auto display = Board::GetInstance().GetDisplay();
             display->UpdateStatusBar();
@@ -306,6 +394,7 @@ void Application::Run() {
                 // SystemInfo::PrintTaskList();
                 // SystemInfo::PrintTaskCpuUsage(pdMS_TO_TICKS(1000));
             }
+#endif
         }
         if (bits & MAIN_EVENT_STARTUP_HINT_TIMEOUT) {
             HideStartupWakeWordHint();
@@ -347,10 +436,20 @@ void Application::HandleNetworkDisconnectedEvent() {
     if (state == kDeviceStateNotifying) {
         StopNotification();
     }
-    if (state == kDeviceStateConnecting || state == kDeviceStateListening ||
-        state == kDeviceStateSpeaking) {
-        ESP_LOGI(TAG, "Closing audio channel due to network disconnection");
-        protocol_->CloseAudioChannel();
+    switch (session_close::OnNetworkDisconnected(state, protocol_ != nullptr)) {
+        case session_close::DisconnectAction::CloseChannel:
+            ESP_LOGI(TAG, "Closing audio channel due to network disconnection");
+            protocol_->CloseAudioChannel();
+            break;
+        case session_close::DisconnectAction::RecoverIdle:
+            // The protocol was released while a session state was still shown. Report it and
+            // repair the state; never dereference the missing protocol.
+            ESP_LOGW(TAG, "Network disconnected in state %d without a protocol: back to idle",
+                     static_cast<int>(state));
+            SetDeviceState(kDeviceStateIdle);
+            break;
+        default:
+            break;
     }
 
     // Update the status bar immediately to show the network state
@@ -377,8 +476,10 @@ void Application::HandleActivationDoneEvent() {
     if (!has_error) {
         auto display = Board::GetInstance().GetDisplay();
         std::string message = std::string(Lang::Strings::VERSION) + ota_->GetCurrentVersion();
-        display->ShowNotification(message.c_str());
-        display->SetChatMessage("system", "");
+        SPUC_VISUAL_ORDER();
+        SPUC_UI(display)->ShowNotification(message.c_str());
+        SPUC_UI(display)->SetChatMessage("system", "");
+        SPUC_UI_FLUSH();
     }
 
     // Release OTA object after activation is complete
@@ -594,6 +695,11 @@ void Application::InitializeProtocol() {
         if (GetDeviceState() == kDeviceStateSpeaking) {
             audio_service_.PushPacketToDecodeQueue(std::move(packet));
         }
+#if CONFIG_SPUC_DIAG_2K2
+        else {
+            diag2k2::g.decode_not_speaking.Hit(diag2k2::NowUs());
+        }
+#endif
     });
 
     protocol_->OnAudioChannelOpened([this, codec, &board]() {
@@ -606,6 +712,46 @@ void Application::InitializeProtocol() {
         }
     });
 
+#if CONFIG_SPUC_MAIN_LVGL_NONBLOCKING
+    // 2K.3: same steps; the idle state is set first and the screen work never blocks.
+    protocol_->OnAudioChannelClosed([this, &board]() {
+#if CONFIG_SPUC_DIAG_2K2
+        const int64_t diag_close_start = diag2k2::NowUs();
+#endif
+        board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+#if CONFIG_SPUC_DIAG_2K2
+        const int64_t diag_scheduled = diag2k2::NowUs();
+        Schedule([this, diag_close_start, diag_scheduled]() {
+            diag2k2::g.close_schedule.Record(diag2k2::Clamp(diag2k2::NowUs() - diag_scheduled),
+                                             diag_scheduled);
+            FinishAudioChannelClosed();
+            diag2k2::g.close_total.Record(diag2k2::Clamp(diag2k2::NowUs() - diag_close_start),
+                                          diag_close_start);
+        });
+#else
+        Schedule([this]() { FinishAudioChannelClosed(); });
+#endif
+    });
+#elif CONFIG_SPUC_DIAG_2K2
+    // 2K.2-diag: identical steps, timed (callback -> lambda start -> chat cleared -> idle set).
+    protocol_->OnAudioChannelClosed([this, &board]() {
+        const int64_t diag_close_start = diag2k2::NowUs();
+        board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+        const int64_t diag_scheduled = diag2k2::NowUs();
+        Schedule([this, diag_close_start, diag_scheduled]() {
+            const int64_t diag_lambda = diag2k2::NowUs();
+            diag2k2::g.close_schedule.Record(diag2k2::Clamp(diag_lambda - diag_scheduled),
+                                             diag_scheduled);
+            auto display = Board::GetInstance().GetDisplay();
+            display->SetChatMessage("system", "");
+            const int64_t diag_chat = diag2k2::NowUs();
+            diag2k2::g.close_chat.Record(diag2k2::Clamp(diag_chat - diag_lambda), diag_lambda);
+            SetDeviceState(kDeviceStateIdle);
+            diag2k2::g.close_total.Record(diag2k2::Clamp(diag2k2::NowUs() - diag_close_start),
+                                          diag_close_start);
+        });
+    });
+#else
     protocol_->OnAudioChannelClosed([this, &board]() {
         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
         Schedule([this]() {
@@ -614,6 +760,7 @@ void Application::InitializeProtocol() {
             SetDeviceState(kDeviceStateIdle);
         });
     });
+#endif
 
     protocol_->OnIncomingJson([this, display](const cJSON* root) {
         // Parse JSON data
@@ -685,9 +832,12 @@ void Application::InitializeProtocol() {
                     }
                     ESP_LOGI(TAG, "<< %s", text->valuestring);
                     Schedule([display, message = std::string(text->valuestring),
-                              glyphs = std::move(glyphs), bpp]() {
-                        display->AddTextGlyphs(glyphs, bpp);
-                        display->SetChatMessage("assistant", message.c_str());
+                              glyphs = std::move(glyphs), bpp SPUC_UI_SESSION]() {
+                        SPUC_UI_SESSION_CHECK();
+                        SPUC_VISUAL_ORDER();
+                        SPUC_UI(display)->AddTextGlyphs(glyphs, bpp);
+                        SPUC_UI(display)->SetChatMessage("assistant", message.c_str());
+                        SPUC_UI_FLUSH();
                     });
                 }
             }
@@ -701,17 +851,24 @@ void Application::InitializeProtocol() {
                 }
                 ESP_LOGI(TAG, ">> %s", text->valuestring);
                 Schedule([display, message = std::string(text->valuestring),
-                          glyphs = std::move(glyphs), bpp]() {
-                    display->AddTextGlyphs(glyphs, bpp);
-                    display->SetChatMessage("user", message.c_str());
+                          glyphs = std::move(glyphs), bpp SPUC_UI_SESSION]() {
+                    SPUC_UI_SESSION_CHECK();
+                    SPUC_VISUAL_ORDER();
+                    SPUC_UI(display)->AddTextGlyphs(glyphs, bpp);
+                    SPUC_UI(display)->SetChatMessage("user", message.c_str());
+                    SPUC_UI_FLUSH();
                 });
             }
         } else if (strcmp(type->valuestring, "llm") == 0) {
             auto emotion = cJSON_GetObjectItem(root, "emotion");
             if (cJSON_IsString(emotion)) {
-                Schedule([display, emotion_str = std::string(emotion->valuestring)]() {
-                    display->SetEmotion(emotion_str.c_str());
-                });
+                Schedule(
+                    [display, emotion_str = std::string(emotion->valuestring) SPUC_UI_SESSION]() {
+                        SPUC_UI_SESSION_CHECK();
+                        SPUC_VISUAL_ORDER();
+                        SPUC_UI(display)->SetEmotion(emotion_str.c_str());
+                        SPUC_UI_FLUSH();
+                    });
             }
         } else if (strcmp(type->valuestring, "mcp") == 0) {
             auto payload = cJSON_GetObjectItem(root, "payload");
@@ -747,8 +904,12 @@ void Application::InitializeProtocol() {
             if (cJSON_IsObject(payload)) {
                 CJsonStringUniquePtr payload_json(cJSON_PrintUnformatted(payload));
                 if (payload_json) {
-                    Schedule([this, display, payload_str = std::string(payload_json.get())]() {
-                        display->SetChatMessage("system", payload_str.c_str());
+                    Schedule([this, display,
+                              payload_str = std::string(payload_json.get()) SPUC_UI_SESSION]() {
+                        SPUC_UI_SESSION_CHECK();
+                        SPUC_VISUAL_ORDER();
+                        SPUC_UI(display)->SetChatMessage("system", payload_str.c_str());
+                        SPUC_UI_FLUSH();
                     });
                 }
             } else {
@@ -791,9 +952,14 @@ void Application::Alert(const char* status, const char* message, const char* emo
                         const std::string_view& sound) {
     ESP_LOGW(TAG, "Alert [%s] %s: %s", emotion, status, message);
     auto display = Board::GetInstance().GetDisplay();
-    display->SetStatus(status);
-    display->SetEmotion(emotion);
-    display->SetChatMessage("system", message);
+    SPUC_VISUAL_ORDER();
+    SPUC_UI(display)->SetStatus(status);
+    SPUC_UI(display)->SetEmotion(emotion);
+    SPUC_UI(display)->SetChatMessage("system", message);
+#if CONFIG_SPUC_MAIN_LVGL_UI_CONTENT
+    screen_.Barrier();  // the alert stays on screen at least one frame
+#endif
+    SPUC_UI_FLUSH();
     if (!sound.empty()) {
         audio_service_.PlaySound(sound);
     }
@@ -803,9 +969,11 @@ void Application::DismissAlert() {
     last_error_message_.clear();
     if (GetDeviceState() == kDeviceStateIdle) {
         auto display = Board::GetInstance().GetDisplay();
-        display->SetStatus(Lang::Strings::STANDBY);
-        display->SetEmotion("neutral");
-        display->SetChatMessage("system", "");
+        SPUC_VISUAL_ORDER();
+        SPUC_UI(display)->SetStatus(Lang::Strings::STANDBY);
+        SPUC_UI(display)->SetEmotion("neutral");
+        SPUC_UI(display)->SetChatMessage("system", "");
+        SPUC_UI_FLUSH();
     }
 }
 
@@ -860,6 +1028,11 @@ void Application::HandleToggleChatEvent() {
 void Application::ContinueOpenAudioChannel(ListeningMode mode) {
     // Check state again in case it was changed during scheduling
     if (GetDeviceState() != kDeviceStateConnecting) {
+        return;
+    }
+    if (!protocol_) {
+        ESP_LOGW(TAG, "Cannot open the audio channel: protocol was released");
+        SetDeviceState(kDeviceStateIdle);
         return;
     }
 
@@ -971,6 +1144,10 @@ void Application::HandleWakeWordDetectedEvent() {
 
 void Application::BeginWakeWordInvoke(const std::string& wake_word) {
     // Must run in the main task with the device in idle state
+    if (!protocol_) {
+        ESP_LOGW(TAG, "Wake word ignored: protocol was released");
+        return;
+    }
     audio_service_.EncodeWakeWord();
 
     // Always pass through the connecting state, even if the audio channel is
@@ -996,6 +1173,11 @@ void Application::BeginWakeWordInvoke(const std::string& wake_word) {
 void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
     // Check state again in case it was changed during scheduling
     if (GetDeviceState() != kDeviceStateConnecting) {
+        return;
+    }
+    if (!protocol_) {
+        ESP_LOGW(TAG, "Cannot open the audio channel: protocol was released");
+        SetDeviceState(kDeviceStateIdle);
         return;
     }
 
@@ -1030,6 +1212,371 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
 #endif
 }
 
+#if CONFIG_SPUC_MAIN_LVGL_NONBLOCKING
+// 2K.3: identical audio work, in the same relative order, but before any screen update; the
+// screen update takes the LVGL lock with a bounded timeout and is otherwise postponed
+// (coalesced) to the next clock tick. See ApplyStateVisuals() for the screen part.
+void Application::HandleStateChangedEvent() {
+    DeviceState new_state = state_machine_.GetState();
+    clock_ticks_ = 0;
+    // Any state change invalidates a pending deferred listening start;
+    // the Listening case below re-arms it when needed.
+    pending_listening_start_ = false;
+
+    auto& board = Board::GetInstance();
+    auto led = board.GetLed();
+    led->OnStateChanged();
+
+    switch (new_state) {
+        case kDeviceStateUnknown:
+        case kDeviceStateIdle:
+            audio_service_.EnableVoiceProcessing(false);
+            audio_service_.EnableWakeWordDetection(true);
+            break;
+        case kDeviceStateListening:
+            // Make sure the audio processor is running
+            if (play_popup_on_listening_ || !audio_service_.IsAudioProcessorRunning()) {
+                // For auto mode, wait for the playback queue to drain before enabling
+                // voice processing (deferred until MAIN_EVENT_PLAYBACK_DRAINED).
+                if (listening_mode_ == kListeningModeAutoStop && !audio_service_.IsPlaybackIdle()) {
+                    pending_listening_start_ = true;
+                } else {
+                    StartListeningAudio();
+                }
+            } else {
+                ConfigureWakeWordForListening();
+            }
+            break;
+        case kDeviceStateSpeaking:
+            if (listening_mode_ != kListeningModeRealtime) {
+                audio_service_.EnableVoiceProcessing(false);
+                // Only AFE wake word can be detected in speaking mode
+                audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
+            }
+            audio_service_.ResetDecoder();
+            break;
+        case kDeviceStateNotifying:
+            audio_service_.EnableVoiceProcessing(false);
+            audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
+            break;
+        case kDeviceStateWifiConfiguring:
+            audio_service_.EnableVoiceProcessing(false);
+            audio_service_.EnableWakeWordDetection(false);
+            break;
+        default:
+            // Do nothing
+            break;
+    }
+
+#if CONFIG_SPUC_MAIN_LVGL_UI_APPLY
+    RequestStateVisuals();
+#else
+    state_visual_pending_ = true;
+    TryApplyStateVisuals(CONFIG_SPUC_MAIN_LVGL_TRANSITION_TIMEOUT_MS);
+#endif
+}
+
+#if CONFIG_SPUC_MAIN_LVGL_UI_APPLY
+#if CONFIG_SPUC_MAIN_LVGL_UI_CONTENT
+// 2K.5. The state visuals are written into the screen model now, in program order with every
+// other screen write (so nothing older can land after them), then drawn as in 2K.4. Idle and
+// Connecting start a new visual session: content of the ended one is dropped from then on.
+void Application::RequestStateVisuals() {
+    const DeviceState state = GetDeviceState();
+    if (state == kDeviceStateIdle || state == kDeviceStateConnecting) {
+        visual_session_.fetch_add(1, std::memory_order_acq_rel);
+    }
+    const uint32_t idle_allowed = last_error_message_.empty() ? kVisualIdleAllowed : 0;
+    DrawStateVisuals(idle_allowed | uint32_t(state));  // into screen_ (SPUC_UI)
+    TryApplyStateVisuals(CONFIG_SPUC_MAIN_LVGL_TRANSITION_TIMEOUT_MS);
+}
+
+bool Application::VisualsPending() const { return screen_.Pending(); }
+
+// Display lock held (recursive), any task: the LVGL task through its timer, the main task
+// through TryApplyStateVisuals / HandleClockTick. Draws the oldest batch of the model.
+void Application::ApplyPendingVisuals() {
+    if (!VisualsPending()) {
+        return;
+    }
+    const int64_t first = screen_.ApplyTo(Board::GetInstance().GetDisplay());
+    const int64_t since = visual_deferred_since_us_.exchange(0, std::memory_order_acq_rel);
+#if CONFIG_SPUC_DIAG_2K2
+    const int64_t now = esp_timer_get_time();
+    if (first != 0) {  // every drawn batch: first write -> drawn
+        diag2k2::g.visual_recovery.Record(diag2k2::Clamp(now - first), first);
+    }
+    const uint32_t coalesced = screen_.coalesced();
+    if (coalesced != visual_coalesced_seen_) {
+        diag2k2::g.visual_coalesced.Hit(now, coalesced - visual_coalesced_seen_);
+        visual_coalesced_seen_ = coalesced;
+    }
+#else
+    (void)first;
+#endif
+    (void)since;
+}
+
+// Main task, after a screen write: draw now if the lock happens to be free, never wait.
+void Application::FlushScreen() { TryApplyStateVisuals(1); }
+
+// Protocol content is dropped if its session ended before it reached the main task.
+bool Application::VisualSessionCurrent(uint32_t session) {
+    if (session == visual_session_.load(std::memory_order_acquire)) {
+        return true;
+    }
+#if CONFIG_SPUC_DIAG_2K2
+    diag2k2::g.visual_stale.Hit(diag2k2::NowUs());
+#endif
+    return false;
+}
+#else
+// 2K.4. Records the latest state visuals (with the error check of the original handler taken
+// now, when the original drew them) and draws them at once if the lock is free within the
+// transition timeout; otherwise the LVGL task draws them between frames (SetUiTaskHook).
+void Application::RequestStateVisuals() {
+    uint32_t seq = ++visual_seq_ & 0xFFFFFF;
+    if (seq == 0) {  // 0 is "never requested"
+        seq = visual_seq_ = 1;
+    }
+    const uint32_t idle_allowed = last_error_message_.empty() ? kVisualIdleAllowed : 0;
+    visual_request_.store(seq << 8 | idle_allowed | uint32_t(GetDeviceState()),
+                          std::memory_order_release);
+    TryApplyStateVisuals(CONFIG_SPUC_MAIN_LVGL_TRANSITION_TIMEOUT_MS);
+}
+
+bool Application::VisualsPending() const {
+    return clear_system_chat_request_.load(std::memory_order_acquire) ||
+           (visual_request_.load(std::memory_order_acquire) >> 8) !=
+               visual_applied_seq_.load(std::memory_order_acquire);
+}
+
+// Display lock held (recursive), any task: the LVGL task through its timer, the main task
+// through TryApplyStateVisuals / HandleClockTick / VisualOrderGuard. The lock serialises the
+// appliers; only the latest request is drawn and each request at most once.
+void Application::ApplyPendingVisuals() {
+    if (!VisualsPending()) {
+        return;
+    }
+    auto display = Board::GetInstance().GetDisplay();
+    if (clear_system_chat_request_.exchange(false, std::memory_order_acq_rel)) {
+        display->SetChatMessage("system", "");
+    }
+    const uint32_t request = visual_request_.load(std::memory_order_acquire);
+    if ((request >> 8) != visual_applied_seq_.load(std::memory_order_relaxed)) {
+        visual_applied_seq_.store(request >> 8, std::memory_order_release);
+        DrawStateVisuals(request);
+    }
+    const int64_t since = visual_deferred_since_us_.exchange(0, std::memory_order_acq_rel);
+    if (since != 0) {
+#if CONFIG_SPUC_DIAG_2K2
+        diag2k2::g.visual_recovery.Record(diag2k2::Clamp(esp_timer_get_time() - since), since);
+#endif
+    }
+}
+#endif  // CONFIG_SPUC_MAIN_LVGL_UI_CONTENT
+
+// Screen part of a state change, exactly the calls the original handler made per state.
+// 2K.5: written into the screen model instead of the display (SPUC_UI).
+void Application::DrawStateVisuals(uint32_t request) {
+    auto display = SPUC_UI(Board::GetInstance().GetDisplay());
+    switch (DeviceState(request & 0x3F)) {
+        case kDeviceStateUnknown:
+        case kDeviceStateIdle:
+            // Keep a just-raised network error visible (see the original handler).
+            if (request & kVisualIdleAllowed) {
+                display->SetStatus(Lang::Strings::STANDBY);
+                display->ClearChatMessages();  // Clear messages first
+                display->SetEmotion("neutral");
+            }
+            break;
+        case kDeviceStateConnecting:
+            display->SetStatus(Lang::Strings::CONNECTING);
+            display->SetEmotion("neutral");
+            display->SetChatMessage("system", "");
+            break;
+        case kDeviceStateListening:
+            display->SetStatus(Lang::Strings::LISTENING);
+            display->SetEmotion("neutral");
+            break;
+        case kDeviceStateSpeaking:
+        case kDeviceStateNotifying:
+            display->SetStatus(Lang::Strings::SPEAKING);
+            break;
+        default:
+            break;
+    }
+}
+
+// Main task. Draws the pending visuals if the lock is free within timeout_ms; otherwise they
+// stay pending for the LVGL task, which is the one rendering while the lock is busy.
+bool Application::TryApplyStateVisuals(int timeout_ms) {
+    if (!VisualsPending()) {
+        return true;
+    }
+    auto display = Board::GetInstance().GetDisplay();
+    DisplayTryLockGuard lock(display, timeout_ms);
+    if (!lock.locked()) {
+        const int64_t now = esp_timer_get_time();
+        int64_t none = 0;
+        visual_deferred_since_us_.compare_exchange_strong(none, now, std::memory_order_acq_rel);
+        if (!VisualsPending()) {  // drawn by the LVGL task meanwhile: nothing was postponed
+            int64_t mine = now;
+            visual_deferred_since_us_.compare_exchange_strong(mine, 0, std::memory_order_acq_rel);
+        }
+#if CONFIG_SPUC_DIAG_2K2
+        diag2k2::g.visual_deferred.Hit(now);
+#endif
+        return false;
+    }
+    ApplyPendingVisuals();
+    return true;
+}
+
+// One second tick, one non-blocking try: still-pending visuals, then the status bar, in that
+// order. A busy lock skips this second; the next tick redraws the current values.
+void Application::HandleClockTick() {
+    clock_ticks_++;
+    auto display = Board::GetInstance().GetDisplay();
+    {
+        DisplayTryLockGuard lock(display, 1);
+        if (lock.locked()) {
+            ApplyPendingVisuals();
+            display->UpdateStatusBar();
+        }
+#if CONFIG_SPUC_DIAG_2K2
+        else {
+            diag2k2::g.tick_skipped.Hit(diag2k2::NowUs());
+        }
+#endif
+    }
+
+    // Print debug info every 10 seconds
+    if (clock_ticks_ % 10 == 0) {
+        SystemInfo::PrintHeapStats();
+    }
+}
+
+// As 2K.3: the idle state is set first; the message clear is drawn before the Idle visuals.
+void Application::FinishAudioChannelClosed() {
+#if CONFIG_SPUC_MAIN_LVGL_UI_CONTENT
+    screen_.SetChatMessage("system", "");
+#else
+    clear_system_chat_request_.store(true, std::memory_order_release);
+#endif
+    const bool changes = GetDeviceState() != kDeviceStateIdle;
+    if (!SetDeviceState(kDeviceStateIdle) || !changes) {
+        // No state handler will run: draw the clear now if the lock is free, else LVGL does.
+        TryApplyStateVisuals(CONFIG_SPUC_MAIN_LVGL_TRANSITION_TIMEOUT_MS);
+    }
+}
+#else
+// Screen part of a state change, exactly the calls the original handler made per state.
+// Called with the LVGL lock already held (recursive), from the main task only.
+void Application::ApplyStateVisuals(DeviceState state) {
+    auto display = Board::GetInstance().GetDisplay();
+    switch (state) {
+        case kDeviceStateUnknown:
+        case kDeviceStateIdle:
+            // Keep a just-raised network error visible (see the original handler).
+            if (last_error_message_.empty()) {
+                display->SetStatus(Lang::Strings::STANDBY);
+                display->ClearChatMessages();  // Clear messages first
+                display->SetEmotion("neutral");
+            }
+            break;
+        case kDeviceStateConnecting:
+            display->SetStatus(Lang::Strings::CONNECTING);
+            display->SetEmotion("neutral");
+            display->SetChatMessage("system", "");
+            break;
+        case kDeviceStateListening:
+            display->SetStatus(Lang::Strings::LISTENING);
+            display->SetEmotion("neutral");
+            break;
+        case kDeviceStateSpeaking:
+        case kDeviceStateNotifying:
+            display->SetStatus(Lang::Strings::SPEAKING);
+            break;
+        default:
+            break;
+    }
+}
+
+// Applies the postponed screen work if the LVGL lock is available within timeout_ms. Only the
+// latest state is drawn (the flags coalesce), so a skipped transition is never replayed.
+bool Application::TryApplyStateVisuals(int timeout_ms) {
+    if (!state_visual_pending_ && !clear_system_chat_pending_) {
+        return true;
+    }
+    auto display = Board::GetInstance().GetDisplay();
+    DisplayTryLockGuard lock(display, timeout_ms);
+    if (!lock.locked()) {
+        const int64_t now = esp_timer_get_time();
+        if (visual_deferred_since_us_ == 0) {
+            visual_deferred_since_us_ = now;
+        }
+#if CONFIG_SPUC_DIAG_2K2
+        diag2k2::g.visual_deferred.Hit(now);
+#endif
+        return false;
+    }
+    if (clear_system_chat_pending_) {
+        clear_system_chat_pending_ = false;
+        display->SetChatMessage("system", "");
+    }
+    if (state_visual_pending_) {
+        state_visual_pending_ = false;
+        ApplyStateVisuals(GetDeviceState());
+    }
+    if (visual_deferred_since_us_ != 0) {
+#if CONFIG_SPUC_DIAG_2K2
+        diag2k2::g.visual_recovery.Record(
+            diag2k2::Clamp(esp_timer_get_time() - visual_deferred_since_us_),
+            visual_deferred_since_us_);
+#endif
+        visual_deferred_since_us_ = 0;
+    }
+    return true;
+}
+
+// One second tick: postponed transition screen work, then the status bar, never waiting for
+// the LVGL lock. A busy lock skips this second; the next tick redraws the current values.
+void Application::HandleClockTick() {
+    clock_ticks_++;
+    TryApplyStateVisuals(1);
+    auto display = Board::GetInstance().GetDisplay();
+    {
+        DisplayTryLockGuard lock(display, 1);
+        if (lock.locked()) {
+            display->UpdateStatusBar();
+        }
+#if CONFIG_SPUC_DIAG_2K2
+        else {
+            diag2k2::g.tick_skipped.Hit(diag2k2::NowUs());
+        }
+#endif
+    }
+
+    // Print debug info every 10 seconds
+    if (clock_ticks_ % 10 == 0) {
+        SystemInfo::PrintHeapStats();
+    }
+}
+
+// Audio channel closed by the protocol: the original lambda cleared the system message and
+// then set Idle. The state change (whose handler runs the audio work first) goes first; the
+// message clear joins the postponed screen work and is drawn before the Idle visuals, as before.
+void Application::FinishAudioChannelClosed() {
+    clear_system_chat_pending_ = true;
+    const bool changes = GetDeviceState() != kDeviceStateIdle;
+    if (!SetDeviceState(kDeviceStateIdle) || !changes) {
+        // No state handler will run: draw the clear now if the lock is free, else on the tick.
+        TryApplyStateVisuals(CONFIG_SPUC_MAIN_LVGL_TRANSITION_TIMEOUT_MS);
+    }
+}
+#endif  // CONFIG_SPUC_MAIN_LVGL_UI_APPLY
+#else
 void Application::HandleStateChangedEvent() {
     DeviceState new_state = state_machine_.GetState();
     clock_ticks_ = 0;
@@ -1105,6 +1652,7 @@ void Application::HandleStateChangedEvent() {
             break;
     }
 }
+#endif
 
 void Application::ShowStartupWakeWordHint() {
     // A coalesced activation/state event can queue another idle UI cleanup.
@@ -1113,6 +1661,18 @@ void Application::ShowStartupWakeWordHint() {
         (xEventGroupGetBits(event_group_) & MAIN_EVENT_STATE_CHANGED)) {
         return;
     }
+#if CONFIG_SPUC_MAIN_LVGL_NONBLOCKING
+    // Postponed state visuals (ClearChatMessages) would erase the hint: wait for them too.
+#if CONFIG_SPUC_MAIN_LVGL_UI_APPLY
+    if (VisualsPending()) {
+        return;
+    }
+#else
+    if (state_visual_pending_ || clear_system_chat_pending_) {
+        return;
+    }
+#endif
+#endif
     pending_startup_wake_word_hint_ = false;
     const auto state = GetDeviceState();
     const bool wake_word_running = audio_service_.IsWakeWordRunning();
@@ -1159,7 +1719,8 @@ void Application::ShowStartupWakeWordHint() {
         ESP_ERROR_CHECK(esp_timer_create(&timer_args, &startup_wake_word_hint_timer_));
     }
     ESP_LOGI(TAG, "Startup wake word hint: %s", message.c_str());
-    Board::GetInstance().GetDisplay()->SetChatMessage("assistant", message.c_str());
+    SPUC_UI(Board::GetInstance().GetDisplay())->SetChatMessage("assistant", message.c_str());
+    SPUC_UI_FLUSH();
     startup_wake_word_hint_message_ = std::move(message);
     ESP_ERROR_CHECK(esp_timer_start_once(startup_wake_word_hint_timer_, 5000 * 1000));
 }
@@ -1169,8 +1730,9 @@ void Application::HideStartupWakeWordHint() {
         return;
     }
     // A conversation or alert may have replaced the hint while its timer was running.
-    Board::GetInstance().GetDisplay()->RemoveChatMessage("assistant",
-                                                         startup_wake_word_hint_message_.c_str());
+    SPUC_UI(Board::GetInstance().GetDisplay())
+        ->RemoveChatMessage("assistant", startup_wake_word_hint_message_.c_str());
+    SPUC_UI_FLUSH();
     startup_wake_word_hint_message_.clear();
 }
 
@@ -1178,6 +1740,11 @@ void Application::StartListeningAudio() {
     // Runs in the main loop, either directly from HandleStateChangedEvent or
     // deferred via MAIN_EVENT_PLAYBACK_DRAINED once the playback queue drains.
     if (GetDeviceState() != kDeviceStateListening) {
+        return;
+    }
+    if (!protocol_) {
+        ESP_LOGW(TAG, "Cannot start listening: protocol was released");
+        SetDeviceState(kDeviceStateIdle);
         return;
     }
 
@@ -1236,7 +1803,10 @@ void Application::StartNotification(std::string audio_url, std::vector<NotifySub
         [this](uint32_t id, const std::string& text) {
             Schedule([this, id, text]() {
                 if (GetDeviceState() == kDeviceStateNotifying && notification_playback_id_ == id) {
-                    Board::GetInstance().GetDisplay()->SetChatMessage("assistant", text.c_str());
+                    SPUC_VISUAL_ORDER();
+                    SPUC_UI(Board::GetInstance().GetDisplay())
+                        ->SetChatMessage("assistant", text.c_str());
+                    SPUC_UI_FLUSH();
                 }
             });
         },
@@ -1254,7 +1824,8 @@ void Application::StopNotification() {
     notify_player_.Stop();
     audio_service_.ResetDecoder();
     auto& board = Board::GetInstance();
-    board.GetDisplay()->SetChatMessage("assistant", "");
+    SPUC_UI(board.GetDisplay())->SetChatMessage("assistant", "");
+    SPUC_UI_FLUSH();
     board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
     if (GetDeviceState() == kDeviceStateNotifying) {
         SetDeviceState(kDeviceStateIdle);
@@ -1444,18 +2015,19 @@ void Application::SetAecMode(AecMode mode) {
         switch (aec_mode_) {
             case kAecOff:
                 audio_service_.EnableDeviceAec(false);
-                display->ShowNotification(Lang::Strings::RTC_MODE_OFF);
+                SPUC_UI(display)->ShowNotification(Lang::Strings::RTC_MODE_OFF);
                 break;
             case kAecOnServerSide:
                 audio_service_.EnableDeviceAec(false);
-                display->ShowNotification(Lang::Strings::RTC_MODE_ON);
+                SPUC_UI(display)->ShowNotification(Lang::Strings::RTC_MODE_ON);
                 break;
             case kAecOnDeviceSide:
                 audio_service_.EnableDeviceAec(true);
-                display->ShowNotification(Lang::Strings::RTC_MODE_ON);
+                SPUC_UI(display)->ShowNotification(Lang::Strings::RTC_MODE_ON);
                 break;
         }
 
+        SPUC_UI_FLUSH();
         // If the AEC mode is changed, close the audio channel
         if (protocol_ && protocol_->IsAudioChannelOpened()) {
             protocol_->CloseAudioChannel();
@@ -1476,5 +2048,52 @@ void Application::ResetProtocol() {
         }
         // Reset protocol
         protocol_.reset();
+    });
+}
+
+// Main-task adapter that lets session_close.h drive the real Application.
+struct ApplicationSessionEnv {
+    Application& app;
+
+    DeviceState state() const { return app.GetDeviceState(); }
+    bool protocol_present() const { return app.protocol_ != nullptr; }
+    bool channel_open() const { return app.protocol_ && app.protocol_->IsAudioChannelOpened(); }
+    void stop_notification() { app.StopNotification(); }
+    void close_channel() { app.protocol_->CloseAudioChannel(); }
+    void reset_protocol() { app.protocol_.reset(); }
+    bool set_idle() { return app.SetDeviceState(kDeviceStateIdle); }
+    void schedule(std::function<void()> task) { app.Schedule(std::move(task)); }
+    void note(session_close::Note note) const {
+        switch (note) {
+            case session_close::Note::ForcedIdle:
+                ESP_LOGW(TAG, "Audio channel closed but state lagged: forcing idle");
+                break;
+            case session_close::Note::CloseFailed:
+                ESP_LOGE(TAG, "Audio session could not be closed (state %d)",
+                         static_cast<int>(app.GetDeviceState()));
+                break;
+            case session_close::Note::ReleaseRefusedState:
+                ESP_LOGW(TAG, "Protocol not released: a session started (state %d)",
+                         static_cast<int>(app.GetDeviceState()));
+                break;
+            case session_close::Note::ReleaseRefusedChannelOpen:
+                ESP_LOGW(TAG, "Protocol not released: audio channel was reopened");
+                break;
+            case session_close::Note::ReleaseIncomplete:
+                ESP_LOGE(TAG, "Protocol still present after release");
+                break;
+        }
+    }
+};
+
+void Application::CloseAudioSessionThen(std::function<void(bool)> done) {
+    Schedule([this, done = std::move(done)]() mutable {
+        session_close::CloseSession(ApplicationSessionEnv{*this}, std::move(done));
+    });
+}
+
+void Application::ReleaseProtocolThen(std::function<void(bool)> done) {
+    Schedule([this, done = std::move(done)]() mutable {
+        session_close::ReleaseProtocol(ApplicationSessionEnv{*this}, std::move(done));
     });
 }

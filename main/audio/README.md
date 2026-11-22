@@ -50,6 +50,12 @@ the interleaved PCM returned by the codec.
 
 Multiple-microphone input remains available for developer experiments; the AFE
 still derives its format from the codec's microphone and reference counts.
+The custom `spuc-s3-n16r8-dualmic-st7789` board explicitly supplies `MMR` from
+stereo I2S microphones and a bounded software history of transmitted DMA PCM.
+See its [board notes](../boards/custom/spuc-s3-n16r8-dualmic-st7789/README.md) for
+timing assumptions and pending hardware calibration. Multi-microphone AFE setup
+requests SE, checks the channel geometry, and rejects a configuration that fixes
+the output to raw microphone 0 or disables SE. Fetch output must remain mono.
 For Box Lite, the final `BoxAudioCodecLite` constructor parameter is
 `microphone_channels`, defaulting to `1`. Pass `2` explicitly to test `MMR`
 with reference enabled, or `MM` without it. `EnableInput()` and `Read()` use this
@@ -103,6 +109,25 @@ flowchart LR
 The audio power timer still enables and disables codec ADC/DAC channels based on
 activity; the engine refactor does not change that policy.
 
+Listening warm-up consumes and discards 120 ms of PCM while RX continues to run.
+It does not sleep the input task with an already active DMA channel. The count
+uses 16 kHz frames per channel, so MMR discards the same duration as mono.
+The SPuC codec copies PCM and EOF metadata into one bounded capture ring from the
+DMA callback. A consumer stall drops old blocks and resynchronizes staging;
+it does not restart the peripheral or pair independent PCM/timestamp queues.
+
+### Optional output cancellation
+
+`AudioCodec` accepts a generation-aware `OutputData` overload, a nonblocking
+`CancelOutput(generation)` signal, and `FlushOutput()` for hardware cleanup.
+Default implementations preserve existing codecs' behavior. `AudioService`
+invalidates the generation on reset/stop, including work already popped from
+the queue, and wakes `AudioOutputTask` to flush even when the playback queue is
+empty. Only the output task performs the flush; application/timer callbacks
+must not wait for I2S. Codecs that implement cancellation must reject stale
+generations and clean both pending DMA and software reference data. The SPuC
+codec keeps physical TX clocks running on silence during logical idle.
+
 ## Queue and allocation policy
 
 The service queues use compile-time fixed-capacity storage. Their existing drop,
@@ -111,3 +136,18 @@ allocates deque nodes. `AudioTask` values are stored directly, and Opus encoding
 writes into the packet payload instead of allocating a second temporary output
 buffer. Packet and PCM buffer pools should only be added after target-side heap
 and latency measurements justify their additional ownership complexity.
+
+
+Para la placa SPuC S3, `CONFIG_SPUC_ASYNC_CAPTURE` separa la ingestión MMR del
+feed ESP-SR con una cola acotada por capacidad, edad y generación. Los demás
+motores/códecs usan por defecto las interfaces anteriores; metadata y reset de
+entrada son capacidades opcionales. La arquitectura y las medidas requeridas
+se describen en [fase 2C](../../docs/esp32s3-n16r8-dual-mic-phase2c.md).
+
+The SPuC-only `SPUC_SCHED_DIAGNOSTICS` profile observes scheduling, bounded MMR
+triggers and Opus/PCM availability without changing the audio queue policies.
+It is disabled in normal builds and unavailable on other boards. Its kernel
+accounting is specific to the tested IDF kernel; it measures scheduled time
+(including interrupt service), not instruction-only CPU time. See
+[phase 2F](../../docs/esp32s3-n16r8-dual-mic-phase2f.md) for schemas, costs,
+offline validation and the physical measurements still required.

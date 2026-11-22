@@ -101,6 +101,9 @@ struct AudioTask {
     uint32_t timestamp = 0;
     uint32_t playback_id = 0;
     uint32_t media_position_ms = 0;
+#if CONFIG_SPUC_DIAG_2K2
+    int64_t diag_enqueue_us = 0;  // 2K.2-diag: push time into the encode queue
+#endif
 };
 
 struct DebugStatistics {
@@ -113,6 +116,17 @@ struct DebugStatistics {
 
 class AudioService {
 public:
+    AudioIngressDiagnostics GetInputDiagnostics() {
+#if CONFIG_SPUC_ASYNC_CAPTURE
+        auto* engine = diagnostics_engine_.load();
+        auto result = engine ? engine->GetInputDiagnostics() : AudioIngressDiagnostics{};
+        result.discarded_inactive = discarded_inactive_.load();
+        result.discarded_warmup = discarded_warmup_.load();
+        return result;
+#else
+        return {};
+#endif
+    }
     AudioService();
     ~AudioService();
 
@@ -150,6 +164,10 @@ public:
     void SetModelsList(srmodel_list_t* models_list);
 
 private:
+#if CONFIG_SPUC_ASYNC_CAPTURE
+    std::atomic<AudioEngine*> diagnostics_engine_{nullptr};
+    std::atomic<uint32_t> discarded_inactive_{0}, discarded_warmup_{0};
+#endif
     AudioCodec* codec_ = nullptr;
     AudioServiceCallbacks callbacks_;
     std::unique_ptr<AudioEngine> audio_engine_;

@@ -13,6 +13,13 @@
 #include <functional>
 #include <cstdint>
 #include <vector>
+#if CONFIG_SPUC_MAIN_LVGL_UI_APPLY
+#include <atomic>
+#endif
+#if CONFIG_SPUC_MAIN_LVGL_UI_CONTENT
+#include "display/screen_updates.h"
+#include "display/text_glyph.h"
+#endif
 
 #include "protocol.h"
 #include "ota.h"
@@ -44,6 +51,8 @@ enum AecMode {
     kAecOnDeviceSide,
     kAecOnServerSide,
 };
+
+struct ApplicationSessionEnv;
 
 class Application {
 public:
@@ -128,7 +137,19 @@ public:
      */
     void ResetProtocol();
 
+    /**
+     * Verifiable two-step alternative to ResetProtocol() (thread-safe, non-blocking).
+     * CloseAudioSessionThen() closes the audio session on the main task without destroying
+     * the protocol; done(true) runs on the main task once the state is consistent (Idle).
+     * ReleaseProtocolThen() destroys the protocol only if no session can be using it;
+     * done(true) runs on the main task after the destruction, done(false) means nothing was
+     * destroyed. Neither waits for a fixed time.
+     */
+    void CloseAudioSessionThen(std::function<void(bool)> done);
+    void ReleaseProtocolThen(std::function<void(bool)> done);
+
 private:
+    friend struct ApplicationSessionEnv;
     Application();
     ~Application();
 
@@ -159,7 +180,47 @@ private:
     bool pending_listening_start_ = false;  // Waiting for playback to drain before starting listening (auto mode)
     int clock_ticks_ = 0;
     TaskHandle_t activation_task_handle_ = nullptr;
-
+#if CONFIG_SPUC_MAIN_LVGL_NONBLOCKING
+    // 2K.3: the main task never waits long for the LVGL lock. Screen work that cannot get the
+    // lock within the bounded timeout is coalesced into these flags (latest state only) and
+    // retried, without blocking, on the next clock tick. Main task only.
+#if CONFIG_SPUC_MAIN_LVGL_UI_APPLY
+    // 2K.4: the postponed work is kept in atomics and drawn by whichever task next holds the
+    // display lock: the LVGL task (50 ms LVGL timer, between frames), the clock tick, or a
+    // newer main-task screen write (VisualOrderGuard), so it can never land after newer
+    // content. visual_request_ = seq << 8 | kVisualIdleAllowed | state; the applied sequence
+    // and the request flags are only consumed with the display lock held.
+    static constexpr uint32_t kVisualIdleAllowed = 0x80;  // no error message was shown
+    std::atomic<uint32_t> visual_request_{0};
+    std::atomic<uint32_t> visual_applied_seq_{0};
+    std::atomic<bool> clear_system_chat_request_{false};
+    std::atomic<int64_t> visual_deferred_since_us_{0};
+    uint32_t visual_seq_ = 0;  // main task only
+    class VisualOrderGuard;
+    void RequestStateVisuals();
+    bool VisualsPending() const;
+    void ApplyPendingVisuals();  // display lock held, any task
+    void DrawStateVisuals(uint32_t request);
+#if CONFIG_SPUC_MAIN_LVGL_UI_CONTENT
+    // 2K.5: every session screen write goes to this model (see display/screen_updates.h);
+    // DrawStateVisuals writes into it too. visual_session_ advances at Idle/Connecting so
+    // server content received for an ended session is dropped instead of drawn late.
+    ScreenUpdates<TextGlyph> screen_;
+    std::atomic<uint32_t> visual_session_{0};
+    uint32_t visual_coalesced_seen_ = 0;  // display lock held
+    void FlushScreen();
+    bool VisualSessionCurrent(uint32_t session);
+#endif
+#else
+    bool state_visual_pending_ = false;
+    bool clear_system_chat_pending_ = false;
+    int64_t visual_deferred_since_us_ = 0;
+    void ApplyStateVisuals(DeviceState state);
+#endif
+    bool TryApplyStateVisuals(int timeout_ms);
+    void HandleClockTick();
+    void FinishAudioChannelClosed();
+#endif
 
     // Event handlers
     void HandleStateChangedEvent();

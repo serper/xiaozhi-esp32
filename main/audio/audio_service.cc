@@ -1,6 +1,20 @@
 #include "audio_service.h"
 #include <esp_log.h>
+#include <algorithm>
 #include <cstring>
+#include "audio/latency_trace.h"
+#include "audio/opus_affinity_probe.h"
+#include "audio/scheduling_trace.h"
+#include "audio/stream_trace.h"
+#if CONFIG_SPUC_DIAG_2K2
+#include "audio/diag_2k2.h"
+#endif
+#if CONFIG_SPUC_DIAG_OPUS_PLACEMENT
+#include "audio/diag_opus_placement.h"
+#endif
+#if CONFIG_SPUC_OPUS_PIN_CORE1
+#include "audio/opus_task_affinity.h"
+#endif
 
 #define RATE_CVT_CFG(_src_rate, _dest_rate, _channel)                                        \
     (esp_ae_rate_cvt_cfg_t) {                                                                \
@@ -28,6 +42,9 @@
 AudioService::AudioService() { event_group_ = xEventGroupCreate(); }
 
 AudioService::~AudioService() {
+#if CONFIG_SPUC_ASYNC_CAPTURE
+    diagnostics_engine_ = nullptr;
+#endif
     if (event_group_ != nullptr) {
         vEventGroupDelete(event_group_);
     }
@@ -115,6 +132,10 @@ void AudioService::Initialize(AudioCodec* codec) {
 }
 
 void AudioService::Start() {
+#if CONFIG_SPUC_ASYNC_CAPTURE
+    if (audio_engine_)
+        audio_engine_->ResetInputSession();
+#endif
     service_stopped_.store(false);
     xEventGroupClearBits(event_group_, AS_EVENT_AUDIO_TESTING_RUNNING | AS_EVENT_WAKE_WORD_RUNNING |
                                            AS_EVENT_AUDIO_PROCESSOR_RUNNING |
@@ -161,6 +182,18 @@ void AudioService::Start() {
 #endif
 
     /* Start the opus codec task */
+#if CONFIG_SPUC_OPUS_PIN_CORE1
+    // 2K.6f: explicit affinity to core 1 (only change; see audio/opus_task_affinity.h).
+    if (!opus_task::CreatePinned(
+            [](void* arg) {
+                AudioService* audio_service = (AudioService*)arg;
+                audio_service->OpusCodecTask();
+                vTaskDelete(NULL);
+            },
+            this, &opus_codec_task_handle_)) {
+        ESP_LOGE(TAG, "Failed to create opus_codec task on core %d", int(opus_task::kCore));
+    }
+#else
     xTaskCreate(
         [](void* arg) {
             AudioService* audio_service = (AudioService*)arg;
@@ -168,9 +201,14 @@ void AudioService::Start() {
             vTaskDelete(NULL);
         },
         "opus_codec", 2048 * 12, this, 2, &opus_codec_task_handle_);
+#endif
 }
 
 void AudioService::Stop() {
+#if CONFIG_SPUC_ASYNC_CAPTURE
+    if (audio_engine_)
+        audio_engine_->ResetInputSession();
+#endif
     esp_timer_stop(audio_power_timer_);
     service_stopped_.store(true);
     xEventGroupSetBits(event_group_, AS_EVENT_AUDIO_TESTING_RUNNING | AS_EVENT_WAKE_WORD_RUNNING |
@@ -179,7 +217,15 @@ void AudioService::Stop() {
     bool notify_drained = false;
     {
         std::lock_guard<std::mutex> lock(audio_queue_mutex_);
-        ++playback_generation_;
+        codec_->CancelOutput(++playback_generation_);
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+        scheduling_trace::SetGeneration(playback_generation_);
+        scheduling_trace::ClearPackets();
+#endif
+#if CONFIG_SPUC_TX_TRACE
+        stream_trace::GenerationChanged(playback_generation_);
+#endif
+
         audio_encode_queue_.clear();
         audio_decode_queue_.clear();
         audio_playback_queue_.clear();
@@ -193,6 +239,13 @@ void AudioService::Stop() {
 }
 
 bool AudioService::ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples) {
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+    scheduling_trace::Span read_span(scheduling_trace::InputRead);
+#endif
+#if CONFIG_SPUC_LATENCY_DIAGNOSTICS
+    audio_trace::Span trace(audio_trace::Read);
+#endif
+
     if (!codec_->input_enabled()) {
         esp_timer_stop(audio_power_timer_);
         esp_timer_start_periodic(audio_power_timer_, AUDIO_POWER_CHECK_INTERVAL_MS * 1000);
@@ -240,15 +293,32 @@ bool AudioService::ReadAudioData(std::vector<int16_t>& data, int sample_rate, in
 }
 
 void AudioService::AudioInputTask() {
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+    (void)scheduling_trace::Cpu();
+#endif
     constexpr EventBits_t kAudioInputActiveBits = AS_EVENT_AUDIO_TESTING_RUNNING |
                                                   AS_EVENT_WAKE_WORD_RUNNING |
                                                   AS_EVENT_AUDIO_PROCESSOR_RUNNING;
 
+    int warmup_samples_remaining = 0;
+#if CONFIG_SPUC_ASYNC_CAPTURE
+    std::vector<int16_t> capture_data(480);
+#endif
+
     while (true) {
         EventBits_t bits = xEventGroupWaitBits(
             event_group_, kAudioInputActiveBits | AS_EVENT_AUDIO_INPUT_STOP_REQUEST, pdFALSE,
-            pdFALSE, portMAX_DELAY);
+            pdFALSE,
+#if CONFIG_SPUC_ASYNC_CAPTURE
+            pdMS_TO_TICKS(10)
+#else
+            portMAX_DELAY
+#endif
+        );
 
+#if CONFIG_SPUC_LATENCY_DIAGNOSTICS
+        audio_trace::Span work_trace(audio_trace::InputWork);
+#endif
         if (service_stopped_.load()) {
             // ADC continuous mode keeps its hardware mutex from start until stop,
             // so the input task that started it must also stop it before exiting.
@@ -273,11 +343,20 @@ void AudioService::AudioInputTask() {
             }
         }
 
-        if (audio_input_need_warmup_.exchange(false)) {
-            vTaskDelay(pdMS_TO_TICKS(120));
-            continue;
+        if ((bits & AS_EVENT_AUDIO_PROCESSOR_RUNNING) == 0) {
+            warmup_samples_remaining = 0;
+        }
+        if (audio_input_need_warmup_.exchange(false) && (bits & AS_EVENT_AUDIO_PROCESSOR_RUNNING)) {
+            warmup_samples_remaining = 120 * 16000 / 1000;
         }
 
+#if CONFIG_SPUC_ASYNC_CAPTURE
+        if ((bits & kAudioInputActiveBits) == 0) {
+            if (codec_->input_enabled() && ReadAudioData(capture_data, 16000, 160))
+                discarded_inactive_ += 160;
+            continue;
+        }
+#endif
         /* Used for audio testing in NetworkConfiguring mode by clicking the BOOT button */
         if (bits & AS_EVENT_AUDIO_TESTING_RUNNING) {
             bool testing_queue_full = false;
@@ -293,10 +372,11 @@ void AudioService::AudioInputTask() {
             std::vector<int16_t> data;
             int samples = OPUS_FRAME_DURATION_MS * 16000 / 1000;
             if (ReadAudioData(data, 16000, samples)) {
-                // If input channels is 2, we need to fetch the left channel data
-                if (codec_->input_channels() == 2) {
-                    auto mono_data = std::vector<int16_t>(data.size() / 2);
-                    for (size_t i = 0, j = 0; i < mono_data.size(); ++i, j += 2) {
+                // Keep the first microphone, excluding other microphones and reference.
+                const size_t channels = codec_->input_channels();
+                if (channels > 1) {
+                    auto mono_data = std::vector<int16_t>(data.size() / channels);
+                    for (size_t i = 0, j = 0; i < mono_data.size(); ++i, j += channels) {
                         mono_data[i] = data[j];
                     }
                     data = std::move(mono_data);
@@ -309,9 +389,37 @@ void AudioService::AudioInputTask() {
         /* Feed the selected audio engine */
         if (bits & (AS_EVENT_WAKE_WORD_RUNNING | AS_EVENT_AUDIO_PROCESSOR_RUNNING)) {
             int samples = 160;  // 10ms
+#if CONFIG_SPUC_LATENCY_DIAGNOSTICS
+            static int64_t previous = 0;
+            auto now = esp_timer_get_time();
+            if (previous)
+                audio_trace::Record(audio_trace::InputCadence, now - previous);
+            previous = now;
+#endif
+
+#if CONFIG_SPUC_ASYNC_CAPTURE
+            auto& data = capture_data;
+#else
             std::vector<int16_t> data;
+#endif
             if (ReadAudioData(data, 16000, samples)) {
+                if (warmup_samples_remaining > 0) {
+#if CONFIG_SPUC_ASYNC_CAPTURE
+                    discarded_warmup_ += data.size() / codec_->input_channels();
+#endif
+                    warmup_samples_remaining = std::max(
+                        0, warmup_samples_remaining - int(data.size() / codec_->input_channels()));
+                    continue;
+                }
+
+#if CONFIG_SPUC_LATENCY_DIAGNOSTICS
+                audio_trace::Span trace(audio_trace::Feed);
+#endif
+#if CONFIG_SPUC_ASYNC_CAPTURE
+                audio_engine_->Feed(std::move(data), codec_->GetLastInputMetadata());
+#else
                 audio_engine_->Feed(std::move(data));
+#endif
                 continue;
             }
         }
@@ -324,16 +432,62 @@ void AudioService::AudioInputTask() {
 }
 
 void AudioService::AudioOutputTask() {
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+    (void)scheduling_trace::Cpu();
+#endif
+    uint32_t applied_generation = 0;
     while (true) {
+#if CONFIG_SPUC_LATENCY_DIAGNOSTICS
+        auto queue_wait_start = esp_timer_get_time();
+#endif
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+        scheduling_trace::Span queue_acquire(scheduling_trace::QueueLock);
+#endif
         std::unique_lock<std::mutex> lock(audio_queue_mutex_);
-        audio_queue_cv_.wait(
-            lock, [this]() { return !audio_playback_queue_.empty() || service_stopped_.load(); });
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+        queue_acquire.End();
+#endif
+#if CONFIG_SPUC_LATENCY_DIAGNOSTICS
+        audio_trace::Record(audio_trace::QueueMutex, esp_timer_get_time() - queue_wait_start);
+#endif
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+        scheduling_trace::Record(scheduling_trace::PlaybackWait, audio_decode_queue_.size(),
+                                 audio_playback_queue_.size(), decode_in_flight_);
+        scheduling_trace::Span pcm_wait(scheduling_trace::PlaybackWait);
+#endif
+        audio_queue_cv_.wait(lock, [this, &applied_generation]() {
+            return !audio_playback_queue_.empty() || service_stopped_.load() ||
+                   applied_generation != playback_generation_;
+        });
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+        pcm_wait.End();
+#endif
         if (service_stopped_.load()) {
+            lock.unlock();
+            codec_->FlushOutput();
             break;
         }
+        const uint32_t generation = playback_generation_;
+        if (applied_generation != generation) {
+            lock.unlock();
+            codec_->FlushOutput();
+            applied_generation = generation;
+            continue;
+        }
 
+#if CONFIG_SPUC_LATENCY_DIAGNOSTICS
+        audio_trace::Record(audio_trace::PlaybackDepth, audio_playback_queue_.size());
+#endif
         auto task = std::move(audio_playback_queue_.front());
         audio_playback_queue_.pop_front();
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+        scheduling_trace::Record(scheduling_trace::PcmPop, audio_playback_queue_.size(),
+                                 task.pcm.size(), generation);
+#endif
+#if CONFIG_SPUC_TX_TRACE
+        stream_trace::Record(stream_trace::PcmPop, audio_playback_queue_.size());
+#endif
+
         output_in_flight_ = true;
         audio_queue_cv_.notify_all();
         lock.unlock();
@@ -348,7 +502,37 @@ void AudioService::AudioOutputTask() {
             callbacks_.on_playback_progress(task.playback_id, task.media_position_ms);
         }
 
-        codec_->OutputData(task.pcm);
+#if CONFIG_SPUC_LATENCY_DIAGNOSTICS
+        static int64_t previous = 0;
+        auto now = esp_timer_get_time();
+        if (previous)
+            audio_trace::Record(audio_trace::OutputCadence, now - previous);
+        previous = now;
+        audio_trace::Busy(true);
+#endif
+        {
+#if CONFIG_SPUC_LATENCY_DIAGNOSTICS
+            audio_trace::Span trace(audio_trace::Output);
+#endif
+
+#if CONFIG_SPUC_TX_TRACE
+            stream_trace::Record(stream_trace::Output, task.pcm.size(), generation);
+            stream_trace::Busy(true);
+#endif
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+            scheduling_trace::Record(
+                scheduling_trace::PcmSource, task.pcm.size(), generation,
+                std::all_of(task.pcm.begin(), task.pcm.end(), [](int16_t v) { return v == 0; }));
+            scheduling_trace::Span output_span(scheduling_trace::Output);
+#endif
+            codec_->OutputData(task.pcm, generation);
+#if CONFIG_SPUC_TX_TRACE
+            stream_trace::Busy(false);
+#endif
+        }
+#if CONFIG_SPUC_LATENCY_DIAGNOSTICS
+        audio_trace::Busy(false);
+#endif
 
         /* Update the last output time */
         last_output_time_ = std::chrono::steady_clock::now();
@@ -379,8 +563,23 @@ void AudioService::AudioOutputTask() {
 }
 
 void AudioService::OpusCodecTask() {
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+    (void)scheduling_trace::Cpu();
+#endif
     while (true) {
+#if CONFIG_SPUC_LATENCY_DIAGNOSTICS
+        auto queue_wait_start = esp_timer_get_time();
+#endif
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+        scheduling_trace::Span queue_acquire(scheduling_trace::QueueLock);
+#endif
         std::unique_lock<std::mutex> lock(audio_queue_mutex_);
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+        queue_acquire.End();
+#endif
+#if CONFIG_SPUC_LATENCY_DIAGNOSTICS
+        audio_trace::Record(audio_trace::QueueMutex, esp_timer_get_time() - queue_wait_start);
+#endif
         audio_queue_cv_.wait(lock, [this]() {
             return service_stopped_.load() || !audio_encode_queue_.empty() ||
                    (!audio_decode_queue_.empty() &&
@@ -390,9 +589,23 @@ void AudioService::OpusCodecTask() {
             break;
         }
 
+#if CONFIG_SPUC_OPUS_AFFINITY_PROBE
+        if (opus_affinity::Collecting()) {
+            auto probe_bits = xEventGroupGetBits(event_group_);
+            opus_affinity::SetContext(probe_bits & AS_EVENT_AUDIO_PROCESSOR_RUNNING,
+                                      probe_bits & AS_EVENT_AUDIO_TESTING_RUNNING);
+        }
+#endif
+
         /* Decode the audio from decode queue */
         if (!audio_decode_queue_.empty() &&
             audio_playback_queue_.size() < MAX_PLAYBACK_TASKS_IN_QUEUE) {
+#if CONFIG_SPUC_LATENCY_DIAGNOSTICS
+            audio_trace::Record(audio_trace::DecodeDepth, audio_decode_queue_.size());
+#endif
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+            scheduling_trace::Record(scheduling_trace::Receive, 0, audio_decode_queue_.size(), 1);
+#endif
             auto packet = std::move(audio_decode_queue_.front());
             audio_decode_queue_.pop_front();
             decode_in_flight_ = true;
@@ -408,6 +621,12 @@ void AudioService::OpusCodecTask() {
 
             SetDecodeSampleRate(packet->sample_rate, packet->frame_duration);
             bool decoded = false;
+#if CONFIG_SPUC_DIAG_OPUS_PLACEMENT
+            const auto opus_place = diagopus::Begin(diagopus::kDecode);
+#endif
+#if CONFIG_SPUC_DIAG_2K2
+            diag2k2::Op diag_decode(diag2k2::g.decode, true);
+#endif
             if (opus_decoder_ != nullptr) {
                 task.pcm.resize(decoder_frame_size_);
                 esp_audio_dec_in_raw_t raw = {
@@ -422,8 +641,55 @@ void AudioService::OpusCodecTask() {
                     .decoded_size = 0,
                 };
                 esp_audio_dec_info_t dec_info = {};
+
+#if CONFIG_SPUC_LATENCY_DIAGNOSTICS
+                auto decoder_wait = esp_timer_get_time();
+#endif
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+                scheduling_trace::Span decoder_wait_span(scheduling_trace::DecoderLock);
+#endif
+#if CONFIG_SPUC_DIAG_OPUS_PLACEMENT
+                const int64_t opus_lock_start = diagopus::NowUs();
+#endif
                 std::unique_lock<std::mutex> decoder_lock(decoder_mutex_);
+#if CONFIG_SPUC_DIAG_OPUS_PLACEMENT
+                diagopus::DecoderLockWait(opus_lock_start);
+#endif
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+                decoder_wait_span.End();
+                scheduling_trace::PacketDecode(packet.get(), 0);
+                scheduling_trace::Span decode_span(scheduling_trace::Decode);
+#endif
+
+#if CONFIG_SPUC_LATENCY_DIAGNOSTICS
+                audio_trace::Record(audio_trace::DecoderMutex, esp_timer_get_time() - decoder_wait);
+                auto decode_start = esp_timer_get_time();
+#endif
+
+#if CONFIG_SPUC_TX_TRACE
+                auto stream_decode_start = esp_timer_get_time();
+#endif
+#if CONFIG_SPUC_OPUS_AFFINITY_PROBE
+                auto ret = [&]() {
+                    opus_affinity::Scope probe(opus_affinity::Operation::Decode,
+                                               decoder_sample_rate_, decoder_sample_rate_);
+                    return esp_opus_dec_decode(opus_decoder_, &raw, &out_frame, &dec_info);
+                }();
+#else
                 auto ret = esp_opus_dec_decode(opus_decoder_, &raw, &out_frame, &dec_info);
+#endif
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+                decode_span.End();
+#endif
+
+#if CONFIG_SPUC_LATENCY_DIAGNOSTICS
+                audio_trace::Record(audio_trace::Decode, esp_timer_get_time() - decode_start);
+#endif
+
+#if CONFIG_SPUC_TX_TRACE
+                stream_trace::Record(stream_trace::Decode,
+                                     esp_timer_get_time() - stream_decode_start);
+#endif
                 decoder_lock.unlock();
                 if (ret == ESP_AUDIO_ERR_OK) {
                     task.pcm.resize(out_frame.decoded_size / sizeof(int16_t));
@@ -434,9 +700,18 @@ void AudioService::OpusCodecTask() {
                                                                &target_size);
                         std::vector<int16_t> resampled(target_size);
                         uint32_t actual_output = target_size;
-                        esp_ae_rate_cvt_process(output_resampler_, (esp_ae_sample_t)task.pcm.data(),
-                                                task.pcm.size(), (esp_ae_sample_t)resampled.data(),
-                                                &actual_output);
+#if CONFIG_SPUC_OPUS_AFFINITY_PROBE
+                        {
+                            opus_affinity::Scope rate_probe(opus_affinity::Operation::RateProcess,
+                                                            decoder_sample_rate_,
+                                                            codec_->output_sample_rate());
+#endif
+                            esp_ae_rate_cvt_process(
+                                output_resampler_, (esp_ae_sample_t)task.pcm.data(),
+                                task.pcm.size(), (esp_ae_sample_t)resampled.data(), &actual_output);
+#if CONFIG_SPUC_OPUS_AFFINITY_PROBE
+                        }
+#endif
                         resampled.resize(actual_output);
                         task.pcm = std::move(resampled);
                     }
@@ -447,10 +722,30 @@ void AudioService::OpusCodecTask() {
             } else {
                 ESP_LOGE(TAG, "Audio decoder is not configured");
             }
+#if CONFIG_SPUC_DIAG_2K2
+            diag_decode.End();
+#endif
+#if CONFIG_SPUC_DIAG_OPUS_PLACEMENT
+            diagopus::End(diagopus::kDecode, opus_place);
+#endif
 
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+            {
+                scheduling_trace::Span reacquire(scheduling_trace::QueueLock);
+                lock.lock();
+            }
+#else
             lock.lock();
+#endif
             if (decoded && generation == playback_generation_ && !service_stopped_.load()) {
                 audio_playback_queue_.push_back(std::move(task));
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+                scheduling_trace::Record(scheduling_trace::PcmPush, audio_playback_queue_.size(),
+                                         audio_decode_queue_.size(), generation);
+#endif
+#if CONFIG_SPUC_TX_TRACE
+                stream_trace::Record(stream_trace::PcmEnqueue, audio_playback_queue_.size());
+#endif
             }
             decode_in_flight_ = false;
             debug_statistics_.decode_count++;
@@ -460,14 +755,39 @@ void AudioService::OpusCodecTask() {
             if (notify_drained && callbacks_.on_playback_drained) {
                 callbacks_.on_playback_drained();
             }
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+            {
+                scheduling_trace::Span reacquire(scheduling_trace::QueueLock);
+                lock.lock();
+            }
+#else
             lock.lock();
+#endif
         }
         /* Encode the audio to send queue */
         if (!audio_encode_queue_.empty()) {
+#if CONFIG_SPUC_LATENCY_DIAGNOSTICS
+            audio_trace::Record(audio_trace::EncodeDepth, audio_encode_queue_.size());
+#endif
             auto task = std::move(audio_encode_queue_.front());
             audio_encode_queue_.pop_front();
             audio_queue_cv_.notify_all();
             lock.unlock();
+#if CONFIG_SPUC_DIAG_2K2
+            {
+                // Only this task pops the encode queue: a function-local baseline is enough.
+                static int64_t diag_last_pop = 0;
+                const int64_t diag_now = diag2k2::NowUs();
+                if (task.diag_enqueue_us != 0)
+                    diag2k2::g.encode_wait.Record(diag2k2::Clamp(diag_now - task.diag_enqueue_us),
+                                                  task.diag_enqueue_us);
+                // Gaps of 5 s or more are session boundaries, not stalls.
+                if (diag_last_pop != 0 && diag_now - diag_last_pop < 5000000)
+                    diag2k2::g.encode_gap.Record(diag2k2::Clamp(diag_now - diag_last_pop),
+                                                 diag_last_pop);
+                diag_last_pop = diag_now;
+            }
+#endif
 
             auto packet = std::make_unique<AudioStreamPacket>();
             packet->frame_duration = OPUS_FRAME_DURATION_MS;
@@ -485,7 +805,40 @@ void AudioService::OpusCodecTask() {
                     .len = (uint32_t)encoder_outbuf_size_,
                     .encoded_bytes = 0,
                 };
+
+#if CONFIG_SPUC_LATENCY_DIAGNOSTICS
+                auto encode_start = esp_timer_get_time();
+#endif
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+                scheduling_trace::Span encode_span(scheduling_trace::Encode);
+#endif
+#if CONFIG_SPUC_DIAG_OPUS_PLACEMENT
+                const auto opus_place = diagopus::Begin(diagopus::kEncode);
+#endif
+#if CONFIG_SPUC_DIAG_2K2
+                diag2k2::Op diag_encode(diag2k2::g.encode, true);
+#endif
+#if CONFIG_SPUC_OPUS_AFFINITY_PROBE
+                auto ret = [&]() {
+                    opus_affinity::Scope probe(opus_affinity::Operation::Encode, 16000, 16000);
+                    return esp_opus_enc_process(opus_encoder_, &in, &out);
+                }();
+#else
                 auto ret = esp_opus_enc_process(opus_encoder_, &in, &out);
+#endif
+#if CONFIG_SPUC_DIAG_2K2
+                diag_encode.End();
+#endif
+#if CONFIG_SPUC_DIAG_OPUS_PLACEMENT
+                diagopus::End(diagopus::kEncode, opus_place);
+#endif
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+                encode_span.End();
+#endif
+
+#if CONFIG_SPUC_LATENCY_DIAGNOSTICS
+                audio_trace::Record(audio_trace::Encode, esp_timer_get_time() - encode_start);
+#endif
                 if (ret == ESP_AUDIO_ERR_OK) {
                     packet->payload.resize(out.encoded_bytes);
 
@@ -495,6 +848,10 @@ void AudioService::OpusCodecTask() {
                             /* Never let a full send queue stall encoding: stale realtime
                              * audio is useless to the server, so drop the oldest packet. */
                             if (audio_send_queue_.size() >= MAX_SEND_PACKETS_IN_QUEUE) {
+#if CONFIG_SPUC_LATENCY_DIAGNOSTICS
+                                audio_trace::Record(audio_trace::Drop, 1);
+#endif
+
                                 audio_send_queue_.pop_front();
                             }
                             audio_send_queue_.push_back(std::move(packet));
@@ -522,7 +879,14 @@ void AudioService::OpusCodecTask() {
                          "(got %u, expected %u)",
                          task.pcm.size(), encoder_frame_size_);
             }
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+            {
+                scheduling_trace::Span reacquire(scheduling_trace::QueueLock);
+                lock.lock();
+            }
+#else
             lock.lock();
+#endif
         }
     }
 
@@ -530,17 +894,35 @@ void AudioService::OpusCodecTask() {
 }
 
 void AudioService::SetDecodeSampleRate(int sample_rate, int frame_duration) {
+#if CONFIG_SPUC_OPUS_AFFINITY_PROBE
+    opus_affinity::Scope setup_probe(opus_affinity::Operation::DecoderSetup, sample_rate,
+                                     codec_->output_sample_rate());
+#endif
     if (decoder_sample_rate_ == sample_rate && decoder_duration_ms_ == frame_duration) {
         return;
     }
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+    scheduling_trace::Span setup_mutex(scheduling_trace::DecoderLock);
+#endif
     std::unique_lock<std::mutex> decoder_lock(decoder_mutex_);
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+    setup_mutex.End();
+#endif
     if (opus_decoder_ != nullptr) {
         esp_opus_dec_close(opus_decoder_);
         opus_decoder_ = nullptr;
     }
     decoder_lock.unlock();
     esp_opus_dec_cfg_t opus_dec_cfg = OPUS_DEC_CFG(sample_rate, frame_duration);
+#if CONFIG_SPUC_OPUS_AFFINITY_PROBE
+    auto ret = [&]() {
+        opus_affinity::Scope open_probe(opus_affinity::Operation::DecoderOpen, sample_rate,
+                                        sample_rate);
+        return esp_opus_dec_open(&opus_dec_cfg, sizeof(esp_opus_dec_cfg_t), &opus_decoder_);
+    }();
+#else
     auto ret = esp_opus_dec_open(&opus_dec_cfg, sizeof(esp_opus_dec_cfg_t), &opus_decoder_);
+#endif
     if (opus_decoder_ == nullptr) {
         ESP_LOGE(TAG, "Failed to create audio decoder, error code: %d", ret);
         return;
@@ -559,7 +941,21 @@ void AudioService::SetDecodeSampleRate(int sample_rate, int frame_duration) {
         }
         esp_ae_rate_cvt_cfg_t output_resampler_cfg =
             RATE_CVT_CFG(decoder_sample_rate_, codec->output_sample_rate(), ESP_AUDIO_MONO);
+#if CONFIG_SPUC_DIAG_OPUS_PLACEMENT
+        const auto opus_place = diagopus::Begin(diagopus::kRateOpen);
+#endif
+#if CONFIG_SPUC_OPUS_AFFINITY_PROBE
+        auto resampler_ret = [&]() {
+            opus_affinity::Scope rate_open(opus_affinity::Operation::RateOpen, decoder_sample_rate_,
+                                           codec->output_sample_rate());
+            return esp_ae_rate_cvt_open(&output_resampler_cfg, &output_resampler_);
+        }();
+#else
         auto resampler_ret = esp_ae_rate_cvt_open(&output_resampler_cfg, &output_resampler_);
+#endif
+#if CONFIG_SPUC_DIAG_OPUS_PLACEMENT
+        diagopus::End(diagopus::kRateOpen, opus_place);
+#endif
         if (output_resampler_ == nullptr) {
             ESP_LOGE(TAG, "Failed to create output resampler, error code: %d", resampler_ret);
         }
@@ -570,11 +966,22 @@ void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t
     AudioTask task;
     task.type = type;
     task.pcm = std::move(pcm);
+#if CONFIG_SPUC_DIAG_2K2
+    task.diag_enqueue_us = diag2k2::NowUs();
+    size_t diag_depth = 0;
+    bool diag_dropped = false;
+#endif
 
     uint32_t dropped_total = 0;
     {
         /* Push the task to the encode queue */
+#if CONFIG_SPUC_LATENCY_DIAGNOSTICS
+        auto queue_wait_start = esp_timer_get_time();
+#endif
         std::unique_lock<std::mutex> lock(audio_queue_mutex_);
+#if CONFIG_SPUC_LATENCY_DIAGNOSTICS
+        audio_trace::Record(audio_trace::QueueMutex, esp_timer_get_time() - queue_wait_start);
+#endif
 
         /* If the task is to send queue, we need to set the timestamp */
         if (type == kAudioTaskTypeEncodeToSendQueue && !timestamp_queue_.empty()) {
@@ -587,12 +994,29 @@ void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t
          * whole input pipeline when the send queue stops being drained (e.g. network
          * congestion or a failed UDP send). */
         if (audio_encode_queue_.size() >= MAX_ENCODE_TASKS_IN_QUEUE) {
+#if CONFIG_SPUC_LATENCY_DIAGNOSTICS
+            audio_trace::Record(audio_trace::Drop, 1);
+#endif
             audio_encode_queue_.pop_front();
             dropped_total = ++debug_statistics_.encode_drop_count;
+#if CONFIG_SPUC_DIAG_2K2
+            diag_dropped = true;
+#endif
         }
         audio_encode_queue_.push_back(std::move(task));
+#if CONFIG_SPUC_DIAG_2K2
+        diag_depth = audio_encode_queue_.size();
+#endif
         audio_queue_cv_.notify_all();
     }
+#if CONFIG_SPUC_DIAG_2K2
+    {
+        const int64_t diag_now = diag2k2::NowUs();
+        diag2k2::g.encode_depth.Record(uint32_t(diag_depth), diag_now);
+        if (diag_dropped)
+            diag2k2::g.encode_drop.Hit(diag_now);
+    }
+#endif
 
     /* Log outside the lock (UART writes are slow and would starve the codec task),
      * at most once per second. */
@@ -607,7 +1031,24 @@ void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t
 }
 
 bool AudioService::PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait) {
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+    auto diag_arrival = esp_timer_get_time();
+    scheduling_trace::Span receive_mutex(scheduling_trace::QueueLock);
+#endif
+#if CONFIG_SPUC_LATENCY_DIAGNOSTICS
+    auto queue_wait_start = esp_timer_get_time();
+#endif
     std::unique_lock<std::mutex> lock(audio_queue_mutex_);
+#if CONFIG_SPUC_LATENCY_DIAGNOSTICS
+    audio_trace::Record(audio_trace::QueueMutex, esp_timer_get_time() - queue_wait_start);
+#endif
+
+#if CONFIG_SPUC_TX_TRACE
+    stream_trace::Record(stream_trace::Receive, packet->payload.size(), audio_decode_queue_.size());
+#endif
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+    receive_mutex.End();
+#endif
     const uint32_t generation = playback_generation_;
     if (audio_decode_queue_.size() >= MAX_DECODE_PACKETS_IN_QUEUE) {
         if (wait) {
@@ -616,14 +1057,32 @@ bool AudioService::PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> pa
                        audio_decode_queue_.size() < MAX_DECODE_PACKETS_IN_QUEUE;
             });
         } else {
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+            scheduling_trace::Record(scheduling_trace::Receive, 0, audio_decode_queue_.size(), 2);
+#endif
+#if CONFIG_SPUC_DIAG_2K2
+            diag2k2::g.decode_full.Hit(diag2k2::NowUs());
+#endif
             return false;
         }
     }
     if (service_stopped_.load() || generation != playback_generation_) {
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+        scheduling_trace::Record(scheduling_trace::Receive, 0, audio_decode_queue_.size(), 3);
+#endif
+#if CONFIG_SPUC_DIAG_2K2
+        diag2k2::g.decode_stale.Hit(diag2k2::NowUs());
+#endif
         return false;
     }
     playback_drained_notified_ = false;
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+    scheduling_trace::PacketQueued(packet.get(), audio_decode_queue_.size() + 1, diag_arrival);
+#endif
     audio_decode_queue_.push_back(std::move(packet));
+#if CONFIG_SPUC_DIAG_2K2
+    diag2k2::g.decode_depth.Record(uint32_t(audio_decode_queue_.size()), diag2k2::NowUs());
+#endif
     audio_queue_cv_.notify_all();
     return true;
 }
@@ -800,10 +1259,23 @@ bool AudioService::IsPlaybackIdle() {
 }
 
 void AudioService::ResetDecoder() {
+#if CONFIG_SPUC_ASYNC_CAPTURE
+    if (audio_engine_)
+        audio_engine_->ResetInputSession();
+#endif
+
     bool notify_drained = false;
     {
         std::lock_guard<std::mutex> lock(audio_queue_mutex_);
-        ++playback_generation_;
+        codec_->CancelOutput(++playback_generation_);
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+        scheduling_trace::SetGeneration(playback_generation_);
+        scheduling_trace::ClearPackets();
+#endif
+#if CONFIG_SPUC_TX_TRACE
+        stream_trace::GenerationChanged(playback_generation_);
+#endif
+
         std::unique_lock<std::mutex> decoder_lock(decoder_mutex_);
         if (opus_decoder_ != nullptr) {
             esp_opus_dec_reset(opus_decoder_);
@@ -880,6 +1352,9 @@ bool AudioService::InitializeAudioEngine() {
         return false;
     }
     audio_engine_initialized_ = true;
+#if CONFIG_SPUC_ASYNC_CAPTURE
+    diagnostics_engine_ = audio_engine_.get();
+#endif
     audio_engine_->EnableDeviceAec(device_aec_enabled_);
     return true;
 }

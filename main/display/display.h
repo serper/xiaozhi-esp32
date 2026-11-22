@@ -18,6 +18,9 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#if CONFIG_SPUC_MAIN_LVGL_UI_APPLY
+#include <functional>
+#endif
 #include <vector>
 
 class LvglFont;
@@ -90,6 +93,12 @@ public:
         (void)quality;
         return false;
     }
+#if CONFIG_SPUC_MAIN_LVGL_UI_APPLY
+    // 2K.4: `hook` is then run periodically by the UI (LVGL) task with the display lock held,
+    // between frames, so postponed screen work is drawn without anyone waiting for the lock.
+    // Set once from the main task. Displays without a UI task ignore it.
+    virtual void SetUiTaskHook(std::function<void()> hook) { (void)hook; }
+#endif
 
     inline int width() const { return width_; }
     inline int height() const { return height_; }
@@ -103,9 +112,33 @@ protected:
     Theme* current_theme_ = nullptr;
 
     friend class DisplayLockGuard;
+#if CONFIG_SPUC_MAIN_LVGL_NONBLOCKING
+    friend class DisplayTryLockGuard;
+#endif
     virtual bool Lock(int timeout_ms = 0) = 0;
     virtual void Unlock() = 0;
 };
+
+#if CONFIG_SPUC_MAIN_LVGL_NONBLOCKING
+// 2K.3: bounded LVGL lock for the main task. esp_lvgl_port treats 0 as "wait forever", so the
+// timeout is at least 1 ms (pdMS_TO_TICKS(1) == 0 ticks: a pure try at 100 Hz). Recursive, so
+// the display methods called while it is held re-enter their own DisplayLockGuard at once.
+class DisplayTryLockGuard {
+public:
+    DisplayTryLockGuard(Display* display, int timeout_ms)
+        : display_(display), locked_(display_->Lock(timeout_ms < 1 ? 1 : timeout_ms)) {}
+    ~DisplayTryLockGuard() {
+        if (locked_) {
+            display_->Unlock();
+        }
+    }
+    bool locked() const { return locked_; }
+
+private:
+    Display* display_;
+    bool locked_;
+};
+#endif
 
 class DisplayLockGuard {
 public:

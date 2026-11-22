@@ -17,6 +17,9 @@
 #include <vector>
 
 #include "board.h"
+#if CONFIG_SPUC_DIAG_2K2
+#include "audio/diag_2k2.h"
+#endif
 
 #define TAG "LcdDisplay"
 
@@ -380,7 +383,20 @@ LcdDisplay::~LcdDisplay() {
     }
 }
 
+#if CONFIG_SPUC_DIAG_2K2
+bool LcdDisplay::Lock(int timeout_ms) {
+    // 2K.2-diag: how long callers wait for the LVGL lock (render/flush in progress).
+    const int64_t start = diag2k2::NowUs();
+    const bool locked = lvgl_port_lock(timeout_ms);
+    const int64_t now = diag2k2::NowUs();
+    diag2k2::g.lvgl_wait.Record(diag2k2::Clamp(now - start), start, diag2k2::SelfTag());
+    if (!locked)
+        diag2k2::g.lvgl_timeout.Hit(now);
+    return locked;
+}
+#else
 bool LcdDisplay::Lock(int timeout_ms) { return lvgl_port_lock(timeout_ms); }
+#endif
 
 void LcdDisplay::Unlock() { lvgl_port_unlock(); }
 

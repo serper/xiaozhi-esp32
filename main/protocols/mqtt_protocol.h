@@ -17,6 +17,9 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#if CONFIG_SPUC_DIAG_2K2
+#include "audio/diag_2k2.h"
+#endif
 
 #define MQTT_PING_INTERVAL_SECONDS 90
 #define MQTT_RECONNECT_INTERVAL_MS 60000
@@ -40,6 +43,9 @@ private:
     std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
 
     EventGroupHandle_t event_group_handle_;
+#if CONFIG_SPUC_DIAG_2K2
+    diag2k2::UdpRx diag_rx_;  // written only by the current UDP receive task
+#endif
 
     std::string publish_topic_;
 

@@ -1,0 +1,375 @@
+{
+    "type": "spuc-s3-n16r8-dualmic-st7789",
+    "manufacturer": "custom",
+    "target": "esp32s3",
+    "builds": [
+        {
+            "name": "spuc-s3-n16r8-dualmic-st7789",
+            "sdkconfig_append": [
+                "CONFIG_USE_AUDIO_PROCESSOR=y",
+                "CONFIG_USE_DEVICE_AEC=y",
+                "CONFIG_SPUC_ASYNC_CAPTURE=y",
+                "CONFIG_SPUC_LCD_DIAGNOSTIC=n",
+                "CONFIG_SPUC_ROW_DIAGNOSTIC=n",
+                "CONFIG_SPUC_LATENCY_DIAGNOSTICS=n",
+                "CONFIG_SPUC_SCHED_DIAGNOSTICS=n"
+            ]
+        },
+        {
+            "name": "spuc-s3-n16r8-dualmic-st7789-lcd-diagnostic",
+            "sdkconfig_append": [
+                "CONFIG_USE_AUDIO_PROCESSOR=y",
+                "CONFIG_USE_DEVICE_AEC=y",
+                "CONFIG_SPUC_LCD_DIAGNOSTIC=y"
+            ]
+        },
+        {
+            "name": "spuc-s3-n16r8-dualmic-st7789-latency",
+            "sdkconfig_append": [
+                "CONFIG_USE_AUDIO_PROCESSOR=y",
+                "CONFIG_USE_DEVICE_AEC=y",
+                "CONFIG_SPUC_LATENCY_DIAGNOSTICS=y",
+                "CONFIG_FREERTOS_VTASKLIST_INCLUDE_COREID=y"
+            ]
+        },
+        {
+            "name": "spuc-s3-n16r8-dualmic-st7789-lcd-mode3-1mhz",
+            "sdkconfig_append": [
+                "CONFIG_USE_AUDIO_PROCESSOR=y",
+                "CONFIG_USE_DEVICE_AEC=y",
+                "CONFIG_SPUC_LCD_DIAGNOSTIC=y"
+            ]
+        },
+        {
+            "name": "spuc-s3-n16r8-dualmic-st7789-row-diagnostic",
+            "sdkconfig_append": [
+                "CONFIG_USE_AUDIO_PROCESSOR=y",
+                "CONFIG_USE_DEVICE_AEC=y",
+                "CONFIG_SPUC_LCD_DIAGNOSTIC=y",
+                "CONFIG_SPUC_ROW_DIAGNOSTIC=y"
+            ]
+        },
+        {
+            "name": "spuc-s3-n16r8-dualmic-st7789-2d",
+            "sdkconfig_append": [
+                "CONFIG_USE_AUDIO_PROCESSOR=y",
+                "CONFIG_USE_DEVICE_AEC=y",
+                "CONFIG_SPUC_ASYNC_CAPTURE=y",
+                "CONFIG_SPUC_AFE_FETCH_GATE=y",
+                "CONFIG_SPUC_TX_TRACE=y",
+                "CONFIG_SPUC_LCD_DIAGNOSTIC=n",
+                "CONFIG_SPUC_ROW_DIAGNOSTIC=n",
+                "CONFIG_SPUC_LATENCY_DIAGNOSTICS=n"
+            ]
+        },
+        {
+            "name": "spuc-s3-n16r8-dualmic-st7789-2e-a-fetchgate",
+            "sdkconfig_append": [
+                "CONFIG_USE_AUDIO_PROCESSOR=y",
+                "CONFIG_USE_DEVICE_AEC=y",
+                "CONFIG_SPUC_ASYNC_CAPTURE=y",
+                "CONFIG_SPUC_AFE_FETCH_GATE=y",
+                "CONFIG_SPUC_TX_TRACE=n",
+                "CONFIG_SPUC_LCD_DIAGNOSTIC=n",
+                "CONFIG_SPUC_ROW_DIAGNOSTIC=n",
+                "CONFIG_SPUC_LATENCY_DIAGNOSTICS=n"
+            ]
+        },
+        {
+            "name": "spuc-s3-n16r8-dualmic-st7789-2e-b-trace",
+            "sdkconfig_append": [
+                "CONFIG_USE_AUDIO_PROCESSOR=y",
+                "CONFIG_USE_DEVICE_AEC=y",
+                "CONFIG_SPUC_ASYNC_CAPTURE=y",
+                "CONFIG_SPUC_AFE_FETCH_GATE=n",
+                "CONFIG_SPUC_TX_TRACE=y",
+                "CONFIG_SPUC_LCD_DIAGNOSTIC=n",
+                "CONFIG_SPUC_ROW_DIAGNOSTIC=n",
+                "CONFIG_SPUC_LATENCY_DIAGNOSTICS=n"
+            ]
+        },
+        {
+            "name": "spuc-s3-n16r8-dualmic-st7789-2f-scheduling",
+            "sdkconfig_append": [
+                "CONFIG_USE_AUDIO_PROCESSOR=y",
+                "CONFIG_USE_DEVICE_AEC=y",
+                "CONFIG_SPUC_ASYNC_CAPTURE=y",
+                "CONFIG_SPUC_LCD_DIAGNOSTIC=n",
+                "CONFIG_SPUC_ROW_DIAGNOSTIC=n",
+                "CONFIG_SPUC_LATENCY_DIAGNOSTICS=n",
+                "CONFIG_SPUC_AFE_FETCH_GATE=n",
+                "CONFIG_SPUC_TX_TRACE=n",
+                "CONFIG_SPUC_SCHED_DIAGNOSTICS=y"
+            ]
+        },
+        {
+            "name": "spuc-s3-n16r8-dualmic-st7789-go-affinity",
+            "sdkconfig_append": [
+                "CONFIG_USE_AUDIO_PROCESSOR=y",
+                "CONFIG_USE_DEVICE_AEC=y",
+                "CONFIG_SPUC_ASYNC_CAPTURE=y",
+                "CONFIG_SPUC_AFE_FETCH_GATE=n",
+                "CONFIG_SPUC_TX_TRACE=y",
+                "CONFIG_SPUC_LCD_DIAGNOSTIC=n",
+                "CONFIG_SPUC_ROW_DIAGNOSTIC=n",
+                "CONFIG_SPUC_LATENCY_DIAGNOSTICS=n",
+                "CONFIG_SPUC_SCHED_DIAGNOSTICS=n",
+                "CONFIG_SPUC_OPUS_AFFINITY_PROBE=y"
+            ]
+        },
+        {
+            "name": "spuc-s3-n16r8-dualmic-st7789-2i-lcd-off",
+            "sdkconfig_append": [
+                "CONFIG_USE_AUDIO_PROCESSOR=y",
+                "CONFIG_USE_DEVICE_AEC=y",
+                "CONFIG_SPUC_ASYNC_CAPTURE=y",
+                "CONFIG_SPUC_AFE_FETCH_GATE=n",
+                "CONFIG_SPUC_TX_TRACE=y",
+                "CONFIG_SPUC_LCD_DIAGNOSTIC=n",
+                "CONFIG_SPUC_ROW_DIAGNOSTIC=n",
+                "CONFIG_SPUC_LATENCY_DIAGNOSTICS=n",
+                "CONFIG_SPUC_SCHED_DIAGNOSTICS=n",
+                "CONFIG_SPUC_OPUS_AFFINITY_PROBE=n",
+                "CONFIG_SPUC_LCD_SUPPRESS_REFRESH=y"
+            ]
+        },
+        {
+            "name": "spuc-s3-n16r8-dualmic-st7789-wifi-boot",
+            "sdkconfig_append": [
+                "CONFIG_USE_AUDIO_PROCESSOR=y",
+                "CONFIG_USE_DEVICE_AEC=y",
+                "CONFIG_SPUC_ASYNC_CAPTURE=y",
+                "CONFIG_SPUC_AFE_FETCH_GATE=n",
+                "CONFIG_SPUC_TX_TRACE=y",
+                "CONFIG_SPUC_LCD_DIAGNOSTIC=n",
+                "CONFIG_SPUC_ROW_DIAGNOSTIC=n",
+                "CONFIG_SPUC_LATENCY_DIAGNOSTICS=n",
+                "CONFIG_SPUC_SCHED_DIAGNOSTICS=n",
+                "CONFIG_SPUC_OPUS_AFFINITY_PROBE=n",
+                "CONFIG_SPUC_LCD_SUPPRESS_REFRESH=n",
+                "CONFIG_SPUC_BOOT_WIFI_CONFIG=y"
+            ]
+        },
+        {
+            "name": "spuc-s3-n16r8-dualmic-st7789-wifi-boot-2j1",
+            "sdkconfig_append": [
+                "CONFIG_USE_AUDIO_PROCESSOR=y",
+                "CONFIG_USE_DEVICE_AEC=y",
+                "CONFIG_SPUC_ASYNC_CAPTURE=y",
+                "CONFIG_SPUC_AFE_FETCH_GATE=n",
+                "CONFIG_SPUC_TX_TRACE=y",
+                "CONFIG_SPUC_LCD_DIAGNOSTIC=n",
+                "CONFIG_SPUC_ROW_DIAGNOSTIC=n",
+                "CONFIG_SPUC_LATENCY_DIAGNOSTICS=n",
+                "CONFIG_SPUC_SCHED_DIAGNOSTICS=n",
+                "CONFIG_SPUC_OPUS_AFFINITY_PROBE=n",
+                "CONFIG_SPUC_LCD_SUPPRESS_REFRESH=n",
+                "CONFIG_SPUC_BOOT_WIFI_CONFIG=y",
+                "CONFIG_SPUC_BOOT_WIFI_CONFIG_SYNC_CLOSE=y"
+            ]
+        },
+        {
+            "name": "spuc-s3-n16r8-dualmic-st7789-2k-fetch-credits",
+            "sdkconfig_append": [
+                "CONFIG_USE_AUDIO_PROCESSOR=y",
+                "CONFIG_USE_DEVICE_AEC=y",
+                "CONFIG_SPUC_ASYNC_CAPTURE=y",
+                "CONFIG_SPUC_AFE_FETCH_GATE=n",
+                "CONFIG_SPUC_AFE_FETCH_CREDITS=y",
+                "CONFIG_SPUC_TX_TRACE=y",
+                "CONFIG_SPUC_LCD_DIAGNOSTIC=n",
+                "CONFIG_SPUC_ROW_DIAGNOSTIC=n",
+                "CONFIG_SPUC_LATENCY_DIAGNOSTICS=n",
+                "CONFIG_SPUC_SCHED_DIAGNOSTICS=n",
+                "CONFIG_SPUC_OPUS_AFFINITY_PROBE=n",
+                "CONFIG_SPUC_LCD_SUPPRESS_REFRESH=n",
+                "CONFIG_SPUC_BOOT_WIFI_CONFIG=y",
+                "CONFIG_SPUC_BOOT_WIFI_CONFIG_SYNC_CLOSE=y"
+            ]
+        },
+        {
+            "name": "spuc-s3-n16r8-dualmic-st7789-2k2-diag",
+            "sdkconfig_append": [
+                "CONFIG_USE_AUDIO_PROCESSOR=y",
+                "CONFIG_USE_DEVICE_AEC=y",
+                "CONFIG_SPUC_ASYNC_CAPTURE=y",
+                "CONFIG_SPUC_AFE_FETCH_GATE=n",
+                "CONFIG_SPUC_AFE_FETCH_CREDITS=y",
+                "CONFIG_SPUC_TX_TRACE=y",
+                "CONFIG_SPUC_LCD_DIAGNOSTIC=n",
+                "CONFIG_SPUC_ROW_DIAGNOSTIC=n",
+                "CONFIG_SPUC_LATENCY_DIAGNOSTICS=n",
+                "CONFIG_SPUC_SCHED_DIAGNOSTICS=n",
+                "CONFIG_SPUC_OPUS_AFFINITY_PROBE=n",
+                "CONFIG_SPUC_LCD_SUPPRESS_REFRESH=n",
+                "CONFIG_SPUC_BOOT_WIFI_CONFIG=y",
+                "CONFIG_SPUC_BOOT_WIFI_CONFIG_SYNC_CLOSE=y",
+                "CONFIG_SPUC_DIAG_2K2=y"
+            ]
+        },
+        {
+            "name": "spuc-s3-n16r8-dualmic-st7789-2k3-lvgl",
+            "sdkconfig_append": [
+                "CONFIG_USE_AUDIO_PROCESSOR=y",
+                "CONFIG_USE_DEVICE_AEC=y",
+                "CONFIG_SPUC_ASYNC_CAPTURE=y",
+                "CONFIG_SPUC_AFE_FETCH_GATE=n",
+                "CONFIG_SPUC_AFE_FETCH_CREDITS=y",
+                "CONFIG_SPUC_TX_TRACE=y",
+                "CONFIG_SPUC_LCD_DIAGNOSTIC=n",
+                "CONFIG_SPUC_ROW_DIAGNOSTIC=n",
+                "CONFIG_SPUC_LATENCY_DIAGNOSTICS=n",
+                "CONFIG_SPUC_SCHED_DIAGNOSTICS=n",
+                "CONFIG_SPUC_OPUS_AFFINITY_PROBE=n",
+                "CONFIG_SPUC_LCD_SUPPRESS_REFRESH=n",
+                "CONFIG_SPUC_BOOT_WIFI_CONFIG=y",
+                "CONFIG_SPUC_BOOT_WIFI_CONFIG_SYNC_CLOSE=y",
+                "CONFIG_SPUC_DIAG_2K2=y",
+                "CONFIG_SPUC_MAIN_LVGL_NONBLOCKING=y"
+            ]
+        },
+        {
+            "name": "spuc-s3-n16r8-dualmic-st7789-2k4-lvgl-ui",
+            "sdkconfig_append": [
+                "CONFIG_USE_AUDIO_PROCESSOR=y",
+                "CONFIG_USE_DEVICE_AEC=y",
+                "CONFIG_SPUC_ASYNC_CAPTURE=y",
+                "CONFIG_SPUC_AFE_FETCH_GATE=n",
+                "CONFIG_SPUC_AFE_FETCH_CREDITS=y",
+                "CONFIG_SPUC_TX_TRACE=y",
+                "CONFIG_SPUC_LCD_DIAGNOSTIC=n",
+                "CONFIG_SPUC_ROW_DIAGNOSTIC=n",
+                "CONFIG_SPUC_LATENCY_DIAGNOSTICS=n",
+                "CONFIG_SPUC_SCHED_DIAGNOSTICS=n",
+                "CONFIG_SPUC_OPUS_AFFINITY_PROBE=n",
+                "CONFIG_SPUC_LCD_SUPPRESS_REFRESH=n",
+                "CONFIG_SPUC_BOOT_WIFI_CONFIG=y",
+                "CONFIG_SPUC_BOOT_WIFI_CONFIG_SYNC_CLOSE=y",
+                "CONFIG_SPUC_DIAG_2K2=y",
+                "CONFIG_SPUC_MAIN_LVGL_NONBLOCKING=y",
+                "CONFIG_SPUC_MAIN_LVGL_UI_APPLY=y"
+            ]
+        },
+        {
+            "name": "spuc-s3-n16r8-dualmic-st7789-2k5-lvgl-content",
+            "sdkconfig_append": [
+                "CONFIG_USE_AUDIO_PROCESSOR=y",
+                "CONFIG_USE_DEVICE_AEC=y",
+                "CONFIG_SPUC_ASYNC_CAPTURE=y",
+                "CONFIG_SPUC_AFE_FETCH_GATE=n",
+                "CONFIG_SPUC_AFE_FETCH_CREDITS=y",
+                "CONFIG_SPUC_TX_TRACE=y",
+                "CONFIG_SPUC_LCD_DIAGNOSTIC=n",
+                "CONFIG_SPUC_ROW_DIAGNOSTIC=n",
+                "CONFIG_SPUC_LATENCY_DIAGNOSTICS=n",
+                "CONFIG_SPUC_SCHED_DIAGNOSTICS=n",
+                "CONFIG_SPUC_OPUS_AFFINITY_PROBE=n",
+                "CONFIG_SPUC_LCD_SUPPRESS_REFRESH=n",
+                "CONFIG_SPUC_BOOT_WIFI_CONFIG=y",
+                "CONFIG_SPUC_BOOT_WIFI_CONFIG_SYNC_CLOSE=y",
+                "CONFIG_SPUC_DIAG_2K2=y",
+                "CONFIG_SPUC_MAIN_LVGL_NONBLOCKING=y",
+                "CONFIG_SPUC_MAIN_LVGL_UI_APPLY=y",
+                "CONFIG_SPUC_MAIN_LVGL_UI_CONTENT=y"
+            ]
+        },
+        {
+            "name": "spuc-s3-n16r8-dualmic-st7789-2k6d-diag",
+            "sdkconfig_append": [
+                "CONFIG_USE_AUDIO_PROCESSOR=y",
+                "CONFIG_USE_DEVICE_AEC=y",
+                "CONFIG_SPUC_ASYNC_CAPTURE=y",
+                "CONFIG_SPUC_AFE_FETCH_GATE=n",
+                "CONFIG_SPUC_AFE_FETCH_CREDITS=y",
+                "CONFIG_SPUC_TX_TRACE=y",
+                "CONFIG_SPUC_LCD_DIAGNOSTIC=n",
+                "CONFIG_SPUC_ROW_DIAGNOSTIC=n",
+                "CONFIG_SPUC_LATENCY_DIAGNOSTICS=n",
+                "CONFIG_SPUC_SCHED_DIAGNOSTICS=n",
+                "CONFIG_SPUC_OPUS_AFFINITY_PROBE=n",
+                "CONFIG_SPUC_LCD_SUPPRESS_REFRESH=n",
+                "CONFIG_SPUC_BOOT_WIFI_CONFIG=y",
+                "CONFIG_SPUC_BOOT_WIFI_CONFIG_SYNC_CLOSE=y",
+                "CONFIG_SPUC_DIAG_2K2=y",
+                "CONFIG_SPUC_MAIN_LVGL_NONBLOCKING=y",
+                "CONFIG_SPUC_MAIN_LVGL_UI_APPLY=y",
+                "CONFIG_SPUC_MAIN_LVGL_UI_CONTENT=y",
+                "CONFIG_SPUC_DIAG_2K6=y"
+            ]
+        },
+        {
+            "name": "spuc-s3-n16r8-dualmic-st7789-2k6d-sched-diag",
+            "sdkconfig_append": [
+                "CONFIG_USE_AUDIO_PROCESSOR=y",
+                "CONFIG_USE_DEVICE_AEC=y",
+                "CONFIG_SPUC_ASYNC_CAPTURE=y",
+                "CONFIG_SPUC_AFE_FETCH_GATE=n",
+                "CONFIG_SPUC_AFE_FETCH_CREDITS=y",
+                "CONFIG_SPUC_TX_TRACE=y",
+                "CONFIG_SPUC_LCD_DIAGNOSTIC=n",
+                "CONFIG_SPUC_ROW_DIAGNOSTIC=n",
+                "CONFIG_SPUC_LATENCY_DIAGNOSTICS=n",
+                "CONFIG_SPUC_SCHED_DIAGNOSTICS=n",
+                "CONFIG_SPUC_OPUS_AFFINITY_PROBE=n",
+                "CONFIG_SPUC_LCD_SUPPRESS_REFRESH=n",
+                "CONFIG_SPUC_BOOT_WIFI_CONFIG=y",
+                "CONFIG_SPUC_BOOT_WIFI_CONFIG_SYNC_CLOSE=y",
+                "CONFIG_SPUC_DIAG_2K2=y",
+                "CONFIG_SPUC_MAIN_LVGL_NONBLOCKING=y",
+                "CONFIG_SPUC_MAIN_LVGL_UI_APPLY=y",
+                "CONFIG_SPUC_MAIN_LVGL_UI_CONTENT=y",
+                "CONFIG_SPUC_DIAG_2K6=y",
+                "CONFIG_SPUC_DIAG_2K6_KERNEL_HOOKS=y"
+            ]
+        },
+        {
+            "name": "spuc-s3-n16r8-dualmic-st7789-2k6e-opus-obs",
+            "sdkconfig_append": [
+                "CONFIG_USE_AUDIO_PROCESSOR=y",
+                "CONFIG_USE_DEVICE_AEC=y",
+                "CONFIG_SPUC_ASYNC_CAPTURE=y",
+                "CONFIG_SPUC_AFE_FETCH_GATE=n",
+                "CONFIG_SPUC_AFE_FETCH_CREDITS=y",
+                "CONFIG_SPUC_TX_TRACE=y",
+                "CONFIG_SPUC_LCD_DIAGNOSTIC=n",
+                "CONFIG_SPUC_ROW_DIAGNOSTIC=n",
+                "CONFIG_SPUC_LATENCY_DIAGNOSTICS=n",
+                "CONFIG_SPUC_SCHED_DIAGNOSTICS=n",
+                "CONFIG_SPUC_OPUS_AFFINITY_PROBE=y",
+                "CONFIG_SPUC_LCD_SUPPRESS_REFRESH=n",
+                "CONFIG_SPUC_BOOT_WIFI_CONFIG=y",
+                "CONFIG_SPUC_BOOT_WIFI_CONFIG_SYNC_CLOSE=y",
+                "CONFIG_SPUC_DIAG_2K2=y",
+                "CONFIG_SPUC_MAIN_LVGL_NONBLOCKING=y",
+                "CONFIG_SPUC_MAIN_LVGL_UI_APPLY=y",
+                "CONFIG_SPUC_MAIN_LVGL_UI_CONTENT=y",
+                "CONFIG_SPUC_DIAG_OPUS_PLACEMENT=y"
+            ]
+        },
+        {
+            "name": "spuc-s3-n16r8-dualmic-st7789-2k6f-opus-core1",
+            "sdkconfig_append": [
+                "CONFIG_USE_AUDIO_PROCESSOR=y",
+                "CONFIG_USE_DEVICE_AEC=y",
+                "CONFIG_SPUC_ASYNC_CAPTURE=y",
+                "CONFIG_SPUC_AFE_FETCH_GATE=n",
+                "CONFIG_SPUC_AFE_FETCH_CREDITS=y",
+                "CONFIG_SPUC_TX_TRACE=y",
+                "CONFIG_SPUC_LCD_DIAGNOSTIC=n",
+                "CONFIG_SPUC_ROW_DIAGNOSTIC=n",
+                "CONFIG_SPUC_LATENCY_DIAGNOSTICS=n",
+                "CONFIG_SPUC_SCHED_DIAGNOSTICS=n",
+                "CONFIG_SPUC_OPUS_AFFINITY_PROBE=y",
+                "CONFIG_SPUC_LCD_SUPPRESS_REFRESH=n",
+                "CONFIG_SPUC_BOOT_WIFI_CONFIG=y",
+                "CONFIG_SPUC_BOOT_WIFI_CONFIG_SYNC_CLOSE=y",
+                "CONFIG_SPUC_DIAG_2K2=y",
+                "CONFIG_SPUC_MAIN_LVGL_NONBLOCKING=y",
+                "CONFIG_SPUC_MAIN_LVGL_UI_APPLY=y",
+                "CONFIG_SPUC_MAIN_LVGL_UI_CONTENT=y",
+                "CONFIG_SPUC_DIAG_OPUS_PLACEMENT=y",
+                "CONFIG_SPUC_OPUS_PIN_CORE1=y"
+            ]
+        }
+    ]
+}

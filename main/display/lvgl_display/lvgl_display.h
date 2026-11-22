@@ -32,6 +32,9 @@ public:
     virtual void ClearTextGlyphs() override;
     virtual bool SetTextFont(std::shared_ptr<LvglFont> text_font) override;
     virtual bool SupportsGuiOperations() const override { return true; }
+#if CONFIG_SPUC_MAIN_LVGL_UI_APPLY
+    virtual void SetUiTaskHook(std::function<void()> hook) override;
+#endif
 
 protected:
     esp_pm_lock_handle_t pm_lock_ = nullptr;
@@ -53,6 +56,13 @@ protected:
     esp_timer_handle_t notification_timer_ = nullptr;
     int last_displayed_clock_min_ = -1;   // -1 forces update on first idle tick
     std::unique_ptr<DynamicGlyphCache> dynamic_glyph_cache_;
+#if CONFIG_SPUC_MAIN_LVGL_UI_APPLY
+    std::function<void()> ui_task_hook_;  // run by ui_task_timer_ in the LVGL task
+    lv_timer_t* ui_task_timer_ = nullptr;
+#endif
+#if CONFIG_SPUC_MAIN_LVGL_UI_CONTENT && CONFIG_SPUC_DIAG_2K2
+    int64_t refresh_start_us_ = 0;  // 2K.5 diag: LVGL task only
+#endif
 
     friend class DisplayLockGuard;
     virtual bool Lock(int timeout_ms = 0) = 0;

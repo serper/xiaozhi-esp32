@@ -1,4 +1,13 @@
 #include "afe_audio_engine.h"
+#include "audio/latency_trace.h"
+#include "audio/scheduling_trace.h"
+#include "audio/stream_trace.h"
+#if CONFIG_SPUC_DIAG_2K2
+#include "audio/diag_2k2.h"
+#endif
+#if CONFIG_SPUC_DIAG_2K6
+#include "audio/diag_2k6.h"
+#endif
 
 #include <cassert>
 #include <cstring>
@@ -24,6 +33,30 @@ static constexpr bool kUseAfeForVoiceProcessing = false;
 AfeAudioEngine::AfeAudioEngine() { event_group_ = xEventGroupCreate(); }
 
 AfeAudioEngine::~AfeAudioEngine() {
+#if CONFIG_SPUC_ASYNC_CAPTURE
+    ingress_stop_ = true;
+    if (ingress_task_) {
+        xTaskNotifyGive(ingress_task_);
+        while (!ingress_exited_.load())
+            vTaskDelay(1);
+        vTaskDelete(ingress_task_);
+    }
+    if (processing_task_) {
+#if CONFIG_SPUC_AFE_FETCH_GATE
+        xTaskNotifyGive(processing_task_);
+        while (!processing_exited_.load())
+            vTaskDelay(1);
+#endif
+        vTaskDelete(processing_task_);
+    }
+    if (ingress_) {
+        ingress_->~Queue();
+        heap_caps_free(ingress_);
+    }
+    heap_caps_free(ingress_stack_);
+    heap_caps_free(ingress_tcb_);
+
+#endif
     custom_wake_word_.reset();
     if (afe_data_ != nullptr) {
         afe_iface_->destroy(afe_data_);
@@ -52,7 +85,11 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
                                 srmodel_list_t* models_list) {
     if (afe_data_ != nullptr || (codec_ != nullptr && !kUseAfeForVoiceProcessing &&
                                  wake_detector_ == WakeDetector::kNone)) {
+#if CONFIG_SPUC_ASYNC_CAPTURE
+        return ingress_task_ != nullptr;
+#else
         return true;
+#endif
     }
     if (codec == nullptr) {
         ESP_LOGE(TAG, "Codec is null");
@@ -60,6 +97,31 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
     }
 
     codec_ = codec;
+#if CONFIG_SPUC_ASYNC_CAPTURE
+    if (codec_->input_channels() != 3 || codec_->input_sample_rate() != 16000)
+        return false;
+    if (!ingress_) {
+        void* memory = heap_caps_malloc(sizeof(audio_ingress::Queue), MALLOC_CAP_SPIRAM);
+        if (memory)
+            ingress_ = new (memory) audio_ingress::Queue();
+        ingress_stack_ = static_cast<StackType_t*>(heap_caps_malloc(4096, MALLOC_CAP_SPIRAM));
+        ingress_tcb_ =
+            static_cast<StaticTask_t*>(heap_caps_malloc(sizeof(StaticTask_t), MALLOC_CAP_INTERNAL));
+        if (!ingress_ || !ingress_stack_ || !ingress_tcb_) {
+            if (ingress_) {
+                ingress_->~Queue();
+                heap_caps_free(ingress_);
+                ingress_ = nullptr;
+            }
+            heap_caps_free(ingress_stack_);
+            heap_caps_free(ingress_tcb_);
+            ingress_stack_ = nullptr;
+            ingress_tcb_ = nullptr;
+            return false;
+        }
+    }
+#endif
+
     frame_samples_ = frame_duration_ms * 16000 / 1000;
     output_buffer_.reserve(frame_samples_);
 
@@ -133,6 +195,12 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
     afe_config->aec_init = codec_->input_reference();
     afe_config->aec_mode = AEC_MODE_FD_LOW_COST;
     afe_config->aec_nlp_level = AEC_NLP_LEVEL_VERYAGGR;
+    if (codec_->input_channels() - ref_num > 1) {
+        // Explicit multi-microphone codecs require SE; never fix output to raw mic 0.
+        afe_config->se_init = true;
+        afe_config->fixed_first_channel = false;
+        afe_config->fixed_output_channel = false;
+    }
     afe_config->ns_init = false;
     afe_config->vad_init = kUseAfeForVoiceProcessing;
     afe_config->vad_mode = VAD_MODE_0;
@@ -184,6 +252,26 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
     afe_config->agc_init = false;
     afe_config->memory_alloc_mode = AFE_MEMORY_ALLOC_MORE_PSRAM;
 
+    afe_config = afe_config_check(afe_config);
+    const bool geometry_ok =
+        afe_config != nullptr && afe_config->pcm_config.total_ch_num == codec_->input_channels() &&
+        afe_config->pcm_config.mic_num == codec_->input_channels() - ref_num &&
+        afe_config->pcm_config.ref_num == ref_num && afe_config->pcm_config.sample_rate == 16000;
+    if (!geometry_ok || (codec_->input_channels() - ref_num > 1 &&
+                         (!afe_config->se_init || afe_config->fixed_first_channel))) {
+        ESP_LOGE(TAG, "AFE rejected input layout or multi-microphone SE: %s", input_format.c_str());
+        if (afe_config != nullptr) {
+            afe_config_free(afe_config);
+        }
+        return false;
+    }
+    ESP_LOGI(TAG,
+             "AFE requested FD/LOW_COST format=%s mic=%d ref=%d SE=%d AEC=%d "
+             "VAD=%d WakeNet=%d PSRAM=%d",
+             input_format.c_str(), afe_config->pcm_config.mic_num, ref_num, afe_config->se_init,
+             afe_config->aec_init, afe_config->vad_init, afe_config->wakenet_init,
+             int(afe_config->memory_alloc_mode));
+
     ESP_LOGI(TAG, "Before AFE create: free=%u min=%u largest=%u",
              heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
              heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
@@ -201,6 +289,35 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
         return false;
     }
 
+    if (afe_iface_->get_feed_channel_num(afe_data_) != codec_->input_channels() ||
+        afe_iface_->get_feed_chunksize(afe_data_) <= 0 ||
+        afe_iface_->get_fetch_chunksize(afe_data_) <= 0 ||
+        afe_iface_->get_fetch_channel_num(afe_data_) != 1) {
+        ESP_LOGE(TAG, "AFE feed/fetch geometry differs from codec");
+        afe_iface_->destroy(afe_data_);
+        afe_data_ = nullptr;
+        afe_iface_ = nullptr;
+        return false;
+    }
+    ESP_LOGI(TAG, "AFE geometry feed=%d x %d fetch=%d x %d",
+             afe_iface_->get_feed_chunksize(afe_data_), afe_iface_->get_feed_channel_num(afe_data_),
+             afe_iface_->get_fetch_chunksize(afe_data_),
+             afe_iface_->get_fetch_channel_num(afe_data_));
+
+#if CONFIG_SPUC_ASYNC_CAPTURE && CONFIG_SPUC_AFE_FETCH_CREDITS
+    {
+        // One feed of N frames is expected to yield N / fetch_chunk results. Only an exact
+        // ratio is used; anything else keeps the legacy polling loop.
+        const int feed_frames = afe_iface_->get_feed_chunksize(afe_data_);
+        const int fetch_frames = afe_iface_->get_fetch_chunksize(afe_data_);
+        credit_mode_ =
+            fetch_frames > 0 && feed_frames >= fetch_frames && feed_frames % fetch_frames == 0;
+        fetch_credits_ = audio_ingress::FetchCredits(credit_mode_ ? feed_frames / fetch_frames : 1);
+        ESP_LOGI(TAG, "AFE fetch policy: %s, %u result(s) per accepted feed, timeout %d ms",
+                 credit_mode_ ? "credit-driven" : "legacy polling (ratio not exact)",
+                 fetch_credits_.per_feed(), kCreditFetchTimeoutMs);
+    }
+#endif
     if (wake_detector_ == WakeDetector::kWakeNet) {
         afe_iface_->disable_wakenet(afe_data_);
     }
@@ -252,10 +369,33 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
              heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
              heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
              heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+
+#if CONFIG_SPUC_ASYNC_CAPTURE
+    ESP_LOGI(TAG,
+             "Async MMR: capacity=12 x 10ms queue_bytes=%u max_age_us=120000 worker_stack=4096 "
+             "priority=3 core=0",
+             unsigned(sizeof(audio_ingress::Queue)));
+    input_buffer_.reserve(afe_iface_->get_feed_chunksize(afe_data_) * 3 + 480);
+    if (!ingress_task_)
+        ingress_task_ = xTaskCreateStaticPinnedToCore(
+            [](void* p) { static_cast<AfeAudioEngine*>(p)->IngressTask(); }, "afe_ingress", 4096,
+            this, 3, ingress_stack_, ingress_tcb_, 0);
+    if (!ingress_task_)
+        return false;
+
+#endif
     return true;
 }
 
 void AfeAudioEngine::Feed(std::vector<int16_t>&& data) {
+#if CONFIG_SPUC_ASYNC_CAPTURE
+    Feed(std::move(data), codec_->GetLastInputMetadata());
+#else
+    FeedSynchronous(std::move(data));
+#endif
+}
+
+void AfeAudioEngine::FeedSynchronous(std::vector<int16_t>&& data, uint32_t generation) {
     EventBits_t bits = xEventGroupGetBits(event_group_);
     if ((bits & kVoiceProcessingEnabled) && !kUseAfeForVoiceProcessing) {
         OutputRawAudio(data);
@@ -264,14 +404,89 @@ void AfeAudioEngine::Feed(std::vector<int16_t>&& data) {
         return;
     }
 
+#if CONFIG_SPUC_LATENCY_DIAGNOSTICS
+    auto mutex_start = esp_timer_get_time();
+#endif
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+    scheduling_trace::Span input_lock_span(scheduling_trace::InputLock);
+#endif
+#if CONFIG_SPUC_DIAG_2K2
+    const int64_t diag_lock_start = diag2k2::NowUs();
+#endif
     std::lock_guard<std::mutex> lock(input_buffer_mutex_);
+#if CONFIG_SPUC_DIAG_2K2
+    diag2k2::g.ingress_lock.Record(diag2k2::Clamp(diag2k2::NowUs() - diag_lock_start),
+                                   diag_lock_start);
+#endif
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+    input_lock_span.End();
+#endif
+#if CONFIG_SPUC_LATENCY_DIAGNOSTICS
+    audio_trace::Record(audio_trace::AfeMutex, esp_timer_get_time() - mutex_start);
+#endif
+
     if ((xEventGroupGetBits(event_group_) & kAfeActive) == 0) {
         return;
     }
+
+#if CONFIG_SPUC_ASYNC_CAPTURE
+    if (!IngressCurrent(generation))
+        return;
+#endif
     input_buffer_.insert(input_buffer_.end(), data.begin(), data.end());
     size_t chunk_size = afe_iface_->get_feed_chunksize(afe_data_) * codec_->input_channels();
     while (input_buffer_.size() >= chunk_size) {
-        afe_iface_->feed(afe_data_, input_buffer_.data());
+        {
+#if CONFIG_SPUC_LATENCY_DIAGNOSTICS
+            audio_trace::Span trace(audio_trace::AfeFeed);
+#endif
+#if CONFIG_SPUC_AFE_FETCH_GATE
+            const auto feed_frames = afe_iface_->get_feed_chunksize(afe_data_);
+            const auto fetch_frames = afe_iface_->get_fetch_chunksize(afe_data_);
+            portENTER_CRITICAL(&ingress_lock_);
+            fetch_gate_.Begin(feed_frames, fetch_frames);
+            portEXIT_CRITICAL(&ingress_lock_);
+            xTaskNotifyGive(processing_task_);
+#endif
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+            scheduling_trace::Span feed_span(scheduling_trace::Feed);
+#endif
+#if CONFIG_SPUC_AFE_FETCH_CREDITS
+#if CONFIG_SPUC_DIAG_2K2
+            diag2k2::Op diag_feed(diag2k2::g.ingress_feed, true);
+#endif
+            const int fed = afe_iface_->feed(afe_data_, input_buffer_.data());
+#if CONFIG_SPUC_DIAG_2K2
+            diag_feed.End();
+#endif
+            if (credit_mode_) {
+                // ESP-SR writes the processed block into its ring before feed() returns, so the
+                // chunks are readable now; a rejected feed (<= 0, ring full) wrote nothing.
+                // Credited while input_buffer_mutex_ is still held: ApplyPendingReset() only runs
+                // reset_buffer() with that mutex, so a reset is either before this feed (its
+                // data and credits are current) or after the credit (it clears both).
+                portENTER_CRITICAL(&ingress_lock_);
+                if (fed > 0)
+                    fetch_credits_.OnFeedAccepted();
+                else
+                    fetch_credits_.OnFeedRejected();
+                portEXIT_CRITICAL(&ingress_lock_);
+                if (fed > 0)
+                    WakeProcessing();
+            }
+#else
+            afe_iface_->feed(afe_data_, input_buffer_.data());
+#endif
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+            feed_span.End();
+#endif
+#if CONFIG_SPUC_AFE_FETCH_GATE
+            portENTER_CRITICAL(&ingress_lock_);
+            fetch_gate_.End();
+            portEXIT_CRITICAL(&ingress_lock_);
+            xTaskNotifyGive(processing_task_);
+#endif
+        }
         input_buffer_.erase(input_buffer_.begin(), input_buffer_.begin() + chunk_size);
     }
 }
@@ -302,7 +517,9 @@ void AfeAudioEngine::EnableVoiceProcessing(bool enable) {
         xEventGroupSetBits(event_group_, kVoiceProcessingEnabled);
     } else {
         xEventGroupClearBits(event_group_, kVoiceProcessingEnabled);
+#if !CONFIG_SPUC_ASYNC_CAPTURE
         is_speaking_ = false;
+#endif
     }
     UpdateActiveState();
 }
@@ -348,23 +565,50 @@ void AfeAudioEngine::OnVadStateChange(std::function<void(bool speaking)> callbac
 }
 
 void AfeAudioEngine::UpdateActiveState() {
+#if CONFIG_SPUC_ASYNC_CAPTURE
+    ResetInputSession();
+#endif
+
     EventBits_t bits = xEventGroupGetBits(event_group_);
     const bool afe_active =
         afe_data_ != nullptr && ((bits & kWakeWordEnabled) ||
                                  (kUseAfeForVoiceProcessing && (bits & kVoiceProcessingEnabled)));
+#if CONFIG_SPUC_DIAG_2K2
+    {
+        const int64_t diag_now = diag2k2::NowUs();
+        if (!afe_active) {
+            diag2k2::g.afe_inactive_since.Request(diag_now);
+        } else if (auto inactive = diag2k2::g.afe_inactive_since.Served(diag_now); inactive >= 0) {
+            diag2k2::g.afe_inactive.Record(diag2k2::Clamp(inactive), diag_now - inactive);
+        }
+    }
+#endif
     if (afe_active) {
         xEventGroupSetBits(event_group_, kAfeActive);
     } else {
         xEventGroupClearBits(event_group_, kAfeActive);
         control_generation_.fetch_add(1);
+
+#if CONFIG_SPUC_LATENCY_DIAGNOSTICS
+        auto mutex_start = esp_timer_get_time();
+#endif
+#if !CONFIG_SPUC_ASYNC_CAPTURE
         std::lock_guard<std::mutex> lock(input_buffer_mutex_);
+#if CONFIG_SPUC_LATENCY_DIAGNOSTICS
+        audio_trace::Record(audio_trace::AfeMutex, esp_timer_get_time() - mutex_start);
+#endif
+
         input_buffer_.clear();
+#endif
         if (afe_data_ != nullptr) {
             // Don't call reset_buffer() here: this runs in the main task while
             // ProcessingTask may be inside fetch_with_delay() on the same AFE
             // instance, and a concurrent reset corrupts the ring buffer state.
             // Defer the reset to ProcessingTask, which owns the fetch side.
             reset_pending_ = true;
+#if CONFIG_SPUC_DIAG_2K2
+            diag2k2::g.reset_request.Request(diag2k2::NowUs());
+#endif
         }
     }
     if ((bits & kVoiceProcessingEnabled) == 0) {
@@ -373,6 +617,12 @@ void AfeAudioEngine::UpdateActiveState() {
         output_reset_pending_ = true;
     }
     afe_control_dirty_ = true;
+#if CONFIG_SPUC_DIAG_2K2
+    diag2k2::g.controls_request.Request(diag2k2::NowUs());
+#endif
+#if CONFIG_SPUC_AFE_FETCH_CREDITS
+    WakeProcessing();
+#endif
 }
 
 void AfeAudioEngine::UpdateAecState() {
@@ -380,9 +630,42 @@ void AfeAudioEngine::UpdateAecState() {
         return;
     }
     afe_control_dirty_ = true;
+#if CONFIG_SPUC_DIAG_2K2
+    diag2k2::g.controls_request.Request(diag2k2::NowUs());
+#endif
+#if CONFIG_SPUC_AFE_FETCH_CREDITS
+    WakeProcessing();
+#endif
 }
 
 void AfeAudioEngine::ApplyAfeControls() {
+#if CONFIG_SPUC_ASYNC_CAPTURE
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+    scheduling_trace::Span control_lock_span(scheduling_trace::InputLock);
+#endif
+    std::unique_lock<std::mutex> control_lock(input_buffer_mutex_, std::try_to_lock);
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+    control_lock_span.End();
+    scheduling_trace::Record(scheduling_trace::InputLock, control_lock.owns_lock(), 0, 2);
+#endif
+    if (!control_lock.owns_lock()) {
+        afe_control_dirty_ = true;
+#if CONFIG_SPUC_DIAG_2K2
+        diag2k2::g.controls_busy.Hit(diag2k2::NowUs());
+#endif
+        return;
+    }
+#endif
+#if CONFIG_SPUC_DIAG_2K2
+    diag2k2::Op diag_controls(diag2k2::g.controls, true);
+#endif
+#if CONFIG_SPUC_LATENCY_DIAGNOSTICS
+    audio_trace::Span trace(audio_trace::AfeControl);
+#endif
+
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+    scheduling_trace::Span control_span(scheduling_trace::Control);
+#endif
     EventBits_t bits = xEventGroupGetBits(event_group_);
     if (wake_detector_ == WakeDetector::kWakeNet) {
         if (bits & kWakeWordEnabled) {
@@ -400,44 +683,262 @@ void AfeAudioEngine::ApplyAfeControls() {
             afe_iface_->disable_aec(afe_data_);
         }
     }
+#if CONFIG_SPUC_DIAG_2K2
+    diag_controls.End();
+    const int64_t diag_now = diag2k2::NowUs();
+    if (auto latency = diag2k2::g.controls_request.Served(diag_now); latency >= 0)
+        diag2k2::g.controls_latency.Record(diag2k2::Clamp(latency), diag_now - latency);
+#endif
 }
 
 void AfeAudioEngine::ApplyPendingReset() {
+#if CONFIG_SPUC_LATENCY_DIAGNOSTICS
+    audio_trace::Span trace(audio_trace::AfeReset);
+#endif
+
+#if CONFIG_SPUC_ASYNC_CAPTURE
+    if (!reset_pending_.load())
+        return;
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+    scheduling_trace::Span reset_lock_span(scheduling_trace::InputLock);
+#endif
+    std::unique_lock<std::mutex> reset_lock(input_buffer_mutex_, std::try_to_lock);
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+    reset_lock_span.End();
+    scheduling_trace::Record(scheduling_trace::InputLock, reset_lock.owns_lock(), 0, 2);
+#endif
+    if (!reset_lock.owns_lock()) {
+#if CONFIG_SPUC_DIAG_2K2
+        diag2k2::g.reset_busy.Hit(diag2k2::NowUs());
+#endif
+#if CONFIG_SPUC_DIAG_2K6
+        diag2k6::AfeBusy();
+#endif
+        return;  // Keep fetching to unblock an in-flight feed.
+    }
+#endif
     if (!reset_pending_.exchange(false)) {
         return;
     }
     // Discard audio recorded before (re)activation. Holding input_buffer_mutex_
     // serializes the reset against Feed(); fetch/reset both run in this task.
+
+#if CONFIG_SPUC_LATENCY_DIAGNOSTICS
+    auto mutex_start = esp_timer_get_time();
+#endif
+#if !CONFIG_SPUC_ASYNC_CAPTURE
     std::lock_guard<std::mutex> lock(input_buffer_mutex_);
+#endif
+#if CONFIG_SPUC_LATENCY_DIAGNOSTICS
+    audio_trace::Record(audio_trace::AfeMutex, esp_timer_get_time() - mutex_start);
+#endif
+
     input_buffer_.clear();
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+    scheduling_trace::Span reset_span(scheduling_trace::Reset);
+#endif
+#if CONFIG_SPUC_DIAG_2K2
+    diag2k2::Op diag_reset(diag2k2::g.reset, true);
+#endif
     afe_iface_->reset_buffer(afe_data_);
+#if CONFIG_SPUC_DIAG_2K2
+    diag_reset.End();
+#endif
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+    reset_span.End();
+#endif
+#if CONFIG_SPUC_AFE_FETCH_GATE
+    portENTER_CRITICAL(&ingress_lock_);
+    fetch_gate_.Reset();
+    portEXIT_CRITICAL(&ingress_lock_);
+#endif
+#if CONFIG_SPUC_AFE_FETCH_CREDITS
+    // reset_buffer() discarded everything produced so far: nothing is expected any more.
+    portENTER_CRITICAL(&ingress_lock_);
+    fetch_credits_.Reset();
+    portEXIT_CRITICAL(&ingress_lock_);
+#endif
+#if CONFIG_SPUC_DIAG_2K2
+    {
+        const int64_t diag_now = diag2k2::NowUs();
+        if (auto latency = diag2k2::g.reset_request.Served(diag_now); latency >= 0) {
+            diag2k2::g.reset_latency.Record(diag2k2::Clamp(latency), diag_now - latency);
+#if CONFIG_SPUC_DIAG_2K6
+            diag2k6::AfeServed(latency);
+#endif
+        }
+    }
+#endif
+#if CONFIG_SPUC_ASYNC_CAPTURE
+    is_speaking_ = false;
+#endif
 }
 
 void AfeAudioEngine::ProcessingTask() {
     while (true) {
-        xEventGroupWaitBits(event_group_, kAfeActive, pdFALSE, pdTRUE, portMAX_DELAY);
-        ApplyPendingReset();
-        if ((xEventGroupGetBits(event_group_) & kAfeActive) == 0) {
-            continue;
+#if CONFIG_SPUC_AFE_FETCH_GATE
+        if (ingress_stop_.load() && (!ingress_task_ || ingress_exited_.load())) {
+            processing_exited_ = true;
+            vTaskSuspend(nullptr);
+            return;
         }
+#endif
+#if CONFIG_SPUC_DIAG_2K6
+        diag2k6::AfeMark(diag2k6::kAfeActiveWaitEnter);
+#endif
+        xEventGroupWaitBits(event_group_, kAfeActive, pdFALSE, pdTRUE,
+#if CONFIG_SPUC_AFE_FETCH_GATE
+                            pdMS_TO_TICKS(20)
+#else
+                            portMAX_DELAY
+#endif
+        );
+#if CONFIG_SPUC_DIAG_2K6
+        diag2k6::AfeLoop();
+#endif
+        ApplyPendingReset();
+#if CONFIG_SPUC_AFE_FETCH_GATE
+        // Even after deactivation, drain an in-flight feed before reset/shutdown.
+        portENTER_CRITICAL(&ingress_lock_);
+        bool draining = fetch_gate_.InFlight();
+        portEXIT_CRITICAL(&ingress_lock_);
+        if (!draining && (xEventGroupGetBits(event_group_) & kAfeActive) == 0)
+            continue;
+#else
+        if ((xEventGroupGetBits(event_group_) & kAfeActive) == 0)
+            continue;
+#endif
         if (afe_control_dirty_.exchange(false)) {
             // WakeNet/AEC toggles are not safe against a concurrent fetch,
             // so they are applied here, in the task that owns the fetch side.
             ApplyAfeControls();
         }
+#if CONFIG_SPUC_AFE_FETCH_GATE
+        portENTER_CRITICAL(&ingress_lock_);
+        bool fetch_due = fetch_gate_.Take();
+        portEXIT_CRITICAL(&ingress_lock_);
+        if (!fetch_due) {
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
+            continue;
+        }
+#endif
+#if CONFIG_SPUC_AFE_FETCH_CREDITS
+        unsigned outstanding = 0;
+        if (credit_mode_) {
+            portENTER_CRITICAL(&ingress_lock_);
+            outstanding = fetch_credits_.BeginFetchIfExpected();
+            portEXIT_CRITICAL(&ingress_lock_);
+            if (outstanding == 0) {
+                // Nothing is readable: do not call the AFE. Sleep until a feed is accepted or a
+                // reset/control request needs this task; retry quickly if a deferred
+                // reset/control could not take the input lock. No lock is held while waiting.
+                const bool work_pending = reset_pending_.load() || afe_control_dirty_.load();
+#if CONFIG_SPUC_DIAG_2K6
+                diag2k6::AfeMark(diag2k6::kAfeCreditWaitEnter);
+#endif
+                xEventGroupWaitBits(event_group_, kFetchWake, pdTRUE, pdFALSE,
+                                    pdMS_TO_TICKS(work_pending ? kPendingWorkWaitMs : kIdleWaitMs));
+#if CONFIG_SPUC_DIAG_2K6
+                diag2k6::AfeMark(diag2k6::kAfeCreditWaitExit);
+#endif
+                continue;
+            }
+        }
+#endif
         const uint32_t generation = control_generation_.load();
-        auto* result = afe_iface_->fetch_with_delay(afe_data_, portMAX_DELAY);
-        if (generation != control_generation_.load() ||
+
+#if CONFIG_SPUC_LATENCY_DIAGNOSTICS
+        auto fetch_start = esp_timer_get_time();
+#endif
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+        scheduling_trace::Span fetch_span(scheduling_trace::Fetch);
+#endif
+#if CONFIG_SPUC_DIAG_2K2
+        diag2k2::Op diag_fetch(diag2k2::g.fetch, true);
+#endif
+#if CONFIG_SPUC_DIAG_2K6
+        diag2k6::AfeMark(diag2k6::kAfeFetchEnter);
+#endif
+        auto* result = afe_iface_->fetch_with_delay(afe_data_,
+#if CONFIG_SPUC_AFE_FETCH_GATE
+                                                    pdMS_TO_TICKS(100)
+#elif CONFIG_SPUC_AFE_FETCH_CREDITS
+                                                    pdMS_TO_TICKS(kCreditFetchTimeoutMs)
+#elif CONFIG_SPUC_ASYNC_CAPTURE
+                                                    pdMS_TO_TICKS(20)
+#else
+                                                    portMAX_DELAY
+#endif
+        );
+#if CONFIG_SPUC_DIAG_2K2
+        diag_fetch.End();
+#endif
+#if CONFIG_SPUC_DIAG_2K6
+        diag2k6::AfeMark(diag2k6::kAfeFetchExit);
+#endif
+#if CONFIG_SPUC_AFE_FETCH_CREDITS
+        if (credit_mode_) {
+            // ret_value decides; data_size is set by ESP-SR even when the read failed.
+            const auto outcome = result == nullptr ? audio_ingress::FetchCredits::Outcome::Error
+                                 : result->ret_value == ESP_FAIL
+                                     ? audio_ingress::FetchCredits::Outcome::Timeout
+                                     : audio_ingress::FetchCredits::Outcome::Data;
+            portENTER_CRITICAL(&ingress_lock_);
+            const auto verdict = fetch_credits_.OnOutcome(outcome, outstanding);
+            const bool warn = verdict != audio_ingress::FetchCredits::Verdict::None &&
+                              fetch_warning_limit_.Allow(esp_timer_get_time());
+            audio_ingress::FetchCredits::Counters counters;
+            if (warn) {
+                ++ingress_->diagnostics.fetch_warnings;
+                counters = fetch_credits_.counters();
+            }
+            portEXIT_CRITICAL(&ingress_lock_);
+            if (warn) {
+                // Exceptional only: with exact accounting every credited fetch has data. The
+                // outstanding credits were dropped, so this cannot repeat until new feeds.
+                ESP_LOGW(TAG,
+                         "AFE fetch without data: credits invalidated=%lu timeouts=%lu errors=%lu",
+                         static_cast<unsigned long>(counters.invalidated),
+                         static_cast<unsigned long>(counters.timeouts),
+                         static_cast<unsigned long>(counters.errors));
+            }
+        }
+#endif
+
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+        fetch_span.End();
+#endif
+#if CONFIG_SPUC_LATENCY_DIAGNOSTICS
+        audio_trace::Record(audio_trace::AfeFetch, esp_timer_get_time() - fetch_start);
+#endif
+        if (
+#if CONFIG_SPUC_ASYNC_CAPTURE
+            reset_pending_.load() ||
+#endif
+            generation != control_generation_.load() ||
             (xEventGroupGetBits(event_group_) & kAfeActive) == 0) {
             // A disable/re-enable may make an old blocked fetch return after the
             // AFE is active again. Reset immediately and never process that frame.
+#if CONFIG_SPUC_AFE_FETCH_CREDITS
+            if (credit_mode_ && result != nullptr && result->ret_value != ESP_FAIL) {
+                portENTER_CRITICAL(&ingress_lock_);
+                fetch_credits_.OnStale();
+                portEXIT_CRITICAL(&ingress_lock_);
+            }
+#endif
             ApplyPendingReset();
             continue;
         }
         if (result == nullptr || result->ret_value == ESP_FAIL) {
+#if CONFIG_SPUC_ASYNC_CAPTURE
+            portENTER_CRITICAL(&ingress_lock_);
+            ++ingress_->diagnostics.fetch_waits;
+            portEXIT_CRITICAL(&ingress_lock_);
+#else
             if (result != nullptr) {
                 ESP_LOGW(TAG, "AFE fetch failed: %d", result->ret_value);
             }
+#endif
             continue;
         }
 
@@ -446,6 +947,9 @@ void AfeAudioEngine::ProcessingTask() {
             HandleWakeWordResult(result);
         }
         if (kUseAfeForVoiceProcessing && (bits & kVoiceProcessingEnabled)) {
+#if CONFIG_SPUC_DIAG_2K2
+            diag2k2::Op diag_voice(diag2k2::g.voice, true);
+#endif
             HandleVoiceResult(result);
         }
     }
@@ -638,3 +1142,267 @@ bool AfeAudioEngine::GetWakeWordOpus(std::vector<uint8_t>& opus) {
     wake_word_opus_.pop_front();
     return !opus.empty();
 }
+
+#if CONFIG_SPUC_ASYNC_CAPTURE
+void AfeAudioEngine::Feed(std::vector<int16_t>&& data, AudioInputMetadata metadata) {
+    if (!ingress_ || (xEventGroupGetBits(event_group_) & kAfeActive) == 0)
+        return;
+    portENTER_CRITICAL(&ingress_lock_);
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+    auto before = ingress_->Snapshot();
+#endif
+#if CONFIG_SPUC_DIAG_2K2
+    const uint32_t diag_dropped_before = ingress_->diagnostics.dropped;
+#endif
+    bool accepted = ingress_->Push(data.data(), data.size(), metadata, esp_timer_get_time());
+#if CONFIG_SPUC_DIAG_2K2
+    const uint32_t diag_dropped = ingress_->diagnostics.dropped - diag_dropped_before;
+    const uint32_t diag_depth = ingress_->Snapshot().depth;
+#endif
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+    auto after = ingress_->Snapshot();
+    auto queue_generation = ingress_->Generation();
+    auto lost_metadata = ingress_->last_dropped;
+    auto lost_generation = ingress_->last_dropped_generation;
+#endif
+    portEXIT_CRITICAL(&ingress_lock_);
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+    scheduling_trace::Record(scheduling_trace::MmrPush, after.depth, accepted,
+                             after.dropped - before.dropped, metadata.sequence, queue_generation,
+                             metadata.end_us);
+    scheduling_trace::Record(scheduling_trace::MmrCounters, after.dropped, after.expired,
+                             after.rejected, metadata.sequence, queue_generation, metadata.end_us);
+    scheduling_trace::Record(scheduling_trace::MmrQueue, after.flushed, after.depth, after.high_water,
+                             metadata.sequence, queue_generation, metadata.end_us);
+    if (after.dropped != before.dropped) {
+        scheduling_trace::Record(scheduling_trace::MmrLost, after.dropped, 0, 0,
+                                 lost_metadata.sequence, lost_generation, lost_metadata.end_us);
+    }
+    if (after.dropped != before.dropped || after.expired != before.expired)
+        scheduling_trace::Trigger(1);
+#endif
+#if CONFIG_SPUC_DIAG_2K2
+    {
+        const int64_t diag_now = diag2k2::NowUs();
+        if (diag_dropped)
+            diag2k2::g.mmr_drop.Hit(diag_now, diag_dropped);
+        diag2k2::g.mmr_depth.Record(diag_depth, diag_now);
+    }
+#endif
+#if CONFIG_SPUC_DIAG_2K6
+    if (diag_dropped)  // rare drop path only (DIAG_2K6 depends on DIAG_2K2)
+        diag2k6::MmrDrop(diag_dropped, diag_depth);
+#endif
+    if (accepted)
+        xTaskNotifyGive(ingress_task_);
+}
+#if CONFIG_SPUC_AFE_FETCH_CREDITS
+void AfeAudioEngine::WakeProcessing() {
+    if (event_group_ != nullptr) {
+        xEventGroupSetBits(event_group_, kFetchWake);
+    }
+}
+#endif
+void AfeAudioEngine::ResetInputSession() {
+    if (!ingress_)
+        return;
+    portENTER_CRITICAL(&ingress_lock_);
+    ingress_->Reset(esp_timer_get_time());
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+    auto reset_diag = ingress_->Snapshot();
+    auto reset_generation = ingress_->Generation();
+#endif
+    portEXIT_CRITICAL(&ingress_lock_);
+    control_generation_.fetch_add(1);
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+    scheduling_trace::Record(scheduling_trace::ResetRequest, control_generation_.load(),
+                             reset_diag.flushed, reset_diag.depth, 0, reset_generation);
+#endif
+#if CONFIG_SPUC_TX_TRACE
+    stream_trace::Record(stream_trace::InputGeneration, control_generation_.load());
+#endif
+    reset_pending_ = true;
+#if CONFIG_SPUC_DIAG_2K2
+    diag2k2::g.reset_request.Request(diag2k2::NowUs());
+#endif
+#if CONFIG_SPUC_DIAG_2K6
+    diag2k6::AfeRequest();
+#endif
+    output_reset_pending_ = true;
+    if (ingress_task_)
+        xTaskNotifyGive(ingress_task_);
+#if CONFIG_SPUC_AFE_FETCH_GATE
+    if (processing_task_)
+        xTaskNotifyGive(processing_task_);
+#endif
+#if CONFIG_SPUC_AFE_FETCH_CREDITS
+    WakeProcessing();
+#endif
+}
+bool AfeAudioEngine::IngressCurrent(uint32_t generation) {
+    portENTER_CRITICAL(&ingress_lock_);
+    bool current = ingress_->Current(generation);
+    portEXIT_CRITICAL(&ingress_lock_);
+    return current;
+}
+AudioIngressDiagnostics AfeAudioEngine::GetInputDiagnostics() {
+    if (!ingress_)
+        return {};
+    portENTER_CRITICAL(&ingress_lock_);
+    auto result = ingress_->Snapshot();
+#if CONFIG_SPUC_AFE_FETCH_CREDITS
+    const auto& fetch = fetch_credits_.counters();
+    result.fetch_feeds = fetch.feeds;
+    result.fetch_rejects = fetch.rejects;
+    result.fetch_attempts = fetch.attempts;
+    result.fetch_results = fetch.results;
+    result.fetch_timeouts = fetch.timeouts;
+    result.fetch_errors = fetch.errors;
+    result.fetch_stale = fetch.stale;
+    result.fetch_invalidated = fetch.invalidated;
+#endif
+    portEXIT_CRITICAL(&ingress_lock_);
+    return result;
+}
+void AfeAudioEngine::IngressTask() {
+    // One allocation at task startup, reused for every MMR block.
+    std::vector<int16_t> data(audio_ingress::Queue::kValues);
+    audio_ingress::Queue::Block block;
+    AudioInputMetadata previous{};
+    uint32_t previous_generation = 0;
+#if CONFIG_SPUC_DIAG_2K2
+    int64_t diag_last_feed = 0;
+#endif
+    while (!ingress_stop_.load()) {
+        portENTER_CRITICAL(&ingress_lock_);
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+        auto expired_before = ingress_->diagnostics.expired;
+#endif
+        bool available = ingress_->Pop(block, esp_timer_get_time());
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+        auto expired_after = ingress_->diagnostics.expired;
+#endif
+        portEXIT_CRITICAL(&ingress_lock_);
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+        if (expired_after != expired_before) {
+            scheduling_trace::Record(scheduling_trace::MmrCounters, 0, expired_after, 2);
+            scheduling_trace::Trigger(1);
+        }
+#endif
+        if (!available) {
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
+            continue;
+        }
+#if CONFIG_SPUC_DIAG_2K2
+        diag2k2::g.ingress_age.Record(diag2k2::Clamp(diag2k2::NowUs() - block.metadata.end_us),
+                                      block.metadata.end_us);
+#endif
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+        scheduling_trace::Context(block.metadata.sequence, block.generation, block.metadata.end_us);
+        scheduling_trace::Record(scheduling_trace::MmrPop, 0, reset_pending_.load(),
+                                 afe_control_dirty_.load(), block.metadata.sequence,
+                                 block.generation);
+        scheduling_trace::Span held_span(scheduling_trace::MmrHeld);
+#endif
+        if (!IngressCurrent(block.generation))
+            continue;
+        bool gap = previous.valid && previous_generation == block.generation &&
+                   (block.metadata.sequence != previous.sequence + 1 ||
+                    block.metadata.end_us <= previous.end_us ||
+                    block.metadata.end_us - previous.end_us > 20000);
+        if (gap) {
+            portENTER_CRITICAL(&ingress_lock_);
+            ++ingress_->diagnostics.discontinuities;
+            portEXIT_CRITICAL(&ingress_lock_);
+            control_generation_.fetch_add(1);
+            reset_pending_ = true;
+#if CONFIG_SPUC_DIAG_2K2
+            diag2k2::g.reset_request.Request(diag2k2::NowUs());
+#endif
+            output_reset_pending_ = true;
+#if CONFIG_SPUC_AFE_FETCH_CREDITS
+            WakeProcessing();
+#endif
+        }
+        // Fetch owns reset_buffer. Never wait from the capture task. Fetch uses
+        // a bounded wait and try_lock so an in-flight feed cannot deadlock reset.
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+        scheduling_trace::Span controls_wait_span(scheduling_trace::ControlWait);
+#endif
+#if CONFIG_SPUC_DIAG_2K2
+        int64_t diag_wait_start = 0;
+        uint32_t diag_wait_reason = 0;
+#endif
+#if CONFIG_SPUC_DIAG_2K6
+        bool diag6_waiting = false;  // only while a reset/control is pending
+#endif
+        while ((reset_pending_.load() || afe_control_dirty_.load()) && !ingress_stop_.load() &&
+               IngressCurrent(block.generation)) {
+#if CONFIG_SPUC_DIAG_2K2
+            if (diag_wait_start == 0)
+                diag_wait_start = diag2k2::NowUs();
+            diag_wait_reason |=
+                (reset_pending_.load() ? 1u : 0u) | (afe_control_dirty_.load() ? 2u : 0u);
+#endif
+#if CONFIG_SPUC_DIAG_2K6
+            if (!diag6_waiting) {
+                diag6_waiting = true;
+                diag2k6::IngressWait(true);
+            }
+#endif
+            vTaskDelay(1);
+        }
+#if CONFIG_SPUC_DIAG_2K2
+        if (diag_wait_start != 0)
+            diag2k2::g.ingress_wait.Record(diag2k2::Clamp(diag2k2::NowUs() - diag_wait_start),
+                                           diag_wait_start, diag_wait_reason);
+#endif
+#if CONFIG_SPUC_DIAG_2K6
+        if (diag6_waiting)
+            diag2k6::IngressWait(false, diag_wait_reason);
+#endif
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+        controls_wait_span.End();
+#endif
+        if (ingress_stop_.load())
+            break;
+        portENTER_CRITICAL(&ingress_lock_);
+        bool fresh = ingress_->Fresh(block, esp_timer_get_time());
+        if (!fresh) {
+            if (!ingress_->Current(block.generation))
+                ++ingress_->diagnostics.rejected;
+            else
+                ++ingress_->diagnostics.expired;
+        }
+        portEXIT_CRITICAL(&ingress_lock_);
+#if CONFIG_SPUC_SCHED_DIAGNOSTICS
+        if (!fresh) {
+            scheduling_trace::Record(scheduling_trace::MmrHeld, 0, 0, 2, block.metadata.sequence,
+                                     block.generation, block.metadata.end_us);
+        }
+#endif
+        if (!fresh)
+            continue;
+        if ((xEventGroupGetBits(event_group_) & kAfeActive) == 0)
+            continue;
+        std::copy(block.pcm.begin(), block.pcm.end(), data.begin());
+        FeedSynchronous(std::move(data), block.generation);
+#if CONFIG_SPUC_DIAG_2K2
+        {
+            // Completion-to-completion, so it covers every reason the ingress did not feed:
+            // waits, input lock, vendor feed, starvation, expired blocks. Gaps of 5 s or
+            // more are inactive periods.
+            const int64_t diag_now = diag2k2::NowUs();
+            if (diag_last_feed != 0 && diag_now - diag_last_feed < 5000000)
+                diag2k2::g.ingress_gap.Record(diag2k2::Clamp(diag_now - diag_last_feed),
+                                              diag_last_feed);
+            diag_last_feed = diag_now;
+        }
+#endif
+        previous = block.metadata;
+        previous_generation = block.generation;
+    }
+    ingress_exited_ = true;
+    vTaskSuspend(nullptr);  // Owner deletes the parked task before freeing its stack.
+}
+#endif

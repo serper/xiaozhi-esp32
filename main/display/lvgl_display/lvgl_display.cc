@@ -14,6 +14,12 @@
 #include "lvgl_display.h"
 #include "lvgl_theme.h"
 #include "settings.h"
+#if CONFIG_SPUC_MAIN_LVGL_UI_CONTENT && CONFIG_SPUC_DIAG_2K2
+#include "audio/diag_2k2.h"
+#endif
+#if CONFIG_SPUC_DIAG_2K6
+#include "audio/diag_2k6.h"
+#endif
 
 #define TAG "Display"
 
@@ -114,7 +120,71 @@ void LvglDisplay::ClearTextGlyphs() {
     dynamic_glyph_cache_->Clear();
 }
 
+#if CONFIG_SPUC_MAIN_LVGL_UI_APPLY
+void LvglDisplay::SetUiTaskHook(std::function<void()> hook) {
+    DisplayLockGuard lock(this);
+    ui_task_hook_ = std::move(hook);
+    if (ui_task_timer_ == nullptr) {
+        // An LVGL timer runs inside lv_timer_handler(), i.e. in the LVGL task with the lock
+        // held: the hook draws between frames and never waits for the lock itself.
+        ui_task_timer_ = lv_timer_create(
+            [](lv_timer_t* timer) {
+                auto self = static_cast<LvglDisplay*>(lv_timer_get_user_data(timer));
+                if (self->ui_task_hook_) {
+                    self->ui_task_hook_();
+                }
+            },
+            50, this);
+#if CONFIG_SPUC_MAIN_LVGL_UI_CONTENT && CONFIG_SPUC_DIAG_2K2
+        // 2K.5 diag: how long one LVGL refresh cycle (render + flush) holds the LVGL task.
+        const lv_event_cb_t refresh_cb = [](lv_event_t* e) {
+            auto self = static_cast<LvglDisplay*>(lv_event_get_user_data(e));
+            const int64_t now = esp_timer_get_time();
+            if (lv_event_get_code(e) == LV_EVENT_REFR_START) {
+                self->refresh_start_us_ = now;
+            } else if (self->refresh_start_us_ != 0) {
+                diag2k2::g.lvgl_refresh.Record(diag2k2::Clamp(now - self->refresh_start_us_),
+                                               self->refresh_start_us_);
+                self->refresh_start_us_ = 0;
+            }
+        };
+        lv_display_add_event_cb(display_, refresh_cb, LV_EVENT_REFR_START, this);
+        lv_display_add_event_cb(display_, refresh_cb, LV_EVENT_REFR_READY, this);
+#endif
+#if CONFIG_SPUC_DIAG_2K6
+        // 2K.6 diag: refresh and flush-wait boundaries into the scheduler timeline.
+        const lv_event_cb_t timeline_cb = [](lv_event_t* e) {
+            switch (lv_event_get_code(e)) {
+                case LV_EVENT_REFR_START:
+                    diag2k6::LvEvent(diag2k6::kLvRefrStart);
+                    break;
+                case LV_EVENT_REFR_READY:
+                    diag2k6::LvEvent(diag2k6::kLvRefrReady);
+                    break;
+                case LV_EVENT_FLUSH_WAIT_START:
+                    diag2k6::LvEvent(diag2k6::kLvFlushWaitStart);
+                    break;
+                case LV_EVENT_FLUSH_WAIT_FINISH:
+                    diag2k6::LvEvent(diag2k6::kLvFlushWaitFinish);
+                    break;
+                default:
+                    break;
+            }
+        };
+        for (auto code : {LV_EVENT_REFR_START, LV_EVENT_REFR_READY, LV_EVENT_FLUSH_WAIT_START,
+                          LV_EVENT_FLUSH_WAIT_FINISH})
+            lv_display_add_event_cb(display_, timeline_cb, code, nullptr);
+#endif
+    }
+}
+#endif
+
 LvglDisplay::~LvglDisplay() {
+#if CONFIG_SPUC_MAIN_LVGL_UI_APPLY
+    if (ui_task_timer_ != nullptr) {
+        lv_timer_delete(ui_task_timer_);
+    }
+#endif
     if (notification_timer_ != nullptr) {
         esp_timer_stop(notification_timer_);
         esp_timer_delete(notification_timer_);

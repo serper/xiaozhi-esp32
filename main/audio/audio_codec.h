@@ -1,16 +1,17 @@
 #ifndef _AUDIO_CODEC_H
 #define _AUDIO_CODEC_H
 
-#include <freertos/FreeRTOS.h>
-#include <freertos/event_groups.h>
 #include <driver/i2s_std.h>
 #include <esp_idf_version.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/event_groups.h>
 
-#include <vector>
-#include <string>
 #include <functional>
+#include <string>
+#include <vector>
 
 #include "board.h"
+#include "input_metadata.h"
 
 #define AUDIO_CODEC_DMA_DESC_NUM 6
 #define AUDIO_CODEC_DMA_FRAME_NUM 240
@@ -28,15 +29,21 @@ class AudioCodec {
 public:
     AudioCodec();
     virtual ~AudioCodec();
-    
+
     virtual void SetOutputVolume(int volume);
     virtual void SetInputGain(float gain);
     virtual void EnableInput(bool enable);
     virtual void EnableOutput(bool enable);
 
     virtual void OutputData(std::vector<int16_t>& data);
+    // Generation-aware output is optional. Legacy codecs keep their existing behavior.
+    virtual void OutputData(std::vector<int16_t>& data, uint32_t generation) { OutputData(data); }
+    // Cancellation must only signal here; hardware cleanup runs on AudioOutputTask.
+    virtual void CancelOutput(uint32_t generation) {}
+    virtual void FlushOutput() {}
     virtual bool InputData(std::vector<int16_t>& data);
     virtual void Start();
+    virtual AudioInputMetadata GetLastInputMetadata() const { return {}; }
 
     inline bool duplex() const { return duplex_; }
     inline bool input_reference() const { return input_reference_; }
@@ -68,4 +75,4 @@ protected:
     virtual int Write(const int16_t* data, int samples) = 0;
 };
 
-#endif // _AUDIO_CODEC_H
+#endif  // _AUDIO_CODEC_H
