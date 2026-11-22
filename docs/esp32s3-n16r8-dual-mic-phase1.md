@@ -234,7 +234,7 @@ manualmente `sdkconfig*`, `managed_components/`, `components/` o archivos genera
 ## 6. Entorno y procedimiento de compilación
 
 Comprobaciones realizadas tras cargar
-`/home/sergio/.espressif/release-v6.0/esp-idf/export.sh`:
+`$IDF_PATH/export.sh`:
 
 | Comprobación | Resultado |
 | --- | --- |
@@ -263,7 +263,7 @@ Comandos canónicos cuando exista la nueva placa, desde un checkout/copia de
 fuentes separado con build y configuración propios:
 
 ```sh
-source /home/sergio/.espressif/release-v6.0/esp-idf/export.sh
+source $IDF_PATH/export.sh
 idf.py --version
 python scripts/build.py --list-boards
 python scripts/build.py custom/spuc-s3-n16r8-dualmic-st7789 \
@@ -353,7 +353,7 @@ tests o fuentes ajenos a esta fase.
 Comandos de comprobación ejecutados:
 
 ```sh
-source /home/sergio/.espressif/release-v6.0/esp-idf/export.sh
+source $IDF_PATH/export.sh
 idf.py --version
 python "$IDF_PATH/tools/idf_tools.py" check
 python "$IDF_PATH/tools/idf_tools.py" check-python-dependencies
