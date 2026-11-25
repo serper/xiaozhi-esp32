@@ -47,9 +47,12 @@ class SourceContractTests(unittest.TestCase):
                 text = code(path).replace("kDeviceStateAudioTesting", "")  # a DeviceState value, not audio
                 self.assertIsNone(re.search(word, text, re.I), f"{path.name}: {word}")
 
-    def test_not_part_of_the_firmware_build_yet(self):
+    def test_only_built_with_spuc_expressions(self):
         cmake = (ROOT / "main/CMakeLists.txt").read_text()
-        self.assertNotIn("expression_model", cmake)  # the renderer stage wires it in
+        guard = cmake[cmake.index("if(CONFIG_SPUC_EXPRESSIONS)"):]
+        guard = guard[:guard.index("endif()")]
+        self.assertIn("display/expression/expression_model.cc", guard)
+        self.assertEqual(cmake.count("expression_model"), 1)
 
 
 @unittest.skipUnless(shutil.which("c++"), "requires native C++")

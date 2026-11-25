@@ -395,6 +395,33 @@
                 "CONFIG_SPUC_DIAG_OPUS_PLACEMENT=y",
                 "CONFIG_SPUC_OPUS_PIN_CORE1=y"
             ]
+        },
+        {
+            "name": "spuc-s3-n16r8-dualmic-st7789-expressions-1",
+            "sdkconfig_append": [
+                "CONFIG_USE_AUDIO_PROCESSOR=y",
+                "CONFIG_USE_DEVICE_AEC=y",
+                "CONFIG_SPUC_ASYNC_CAPTURE=y",
+                "CONFIG_SPUC_AFE_FETCH_GATE=n",
+                "CONFIG_SPUC_AFE_FETCH_CREDITS=y",
+                "CONFIG_SPUC_TX_TRACE=y",
+                "CONFIG_SPUC_LCD_DIAGNOSTIC=n",
+                "CONFIG_SPUC_ROW_DIAGNOSTIC=n",
+                "CONFIG_SPUC_LATENCY_DIAGNOSTICS=n",
+                "CONFIG_SPUC_SCHED_DIAGNOSTICS=n",
+                "CONFIG_SPUC_OPUS_AFFINITY_PROBE=y",
+                "CONFIG_SPUC_LCD_SUPPRESS_REFRESH=n",
+                "CONFIG_SPUC_BOOT_WIFI_CONFIG=y",
+                "CONFIG_SPUC_BOOT_WIFI_CONFIG_SYNC_CLOSE=y",
+                "CONFIG_SPUC_DIAG_2K2=y",
+                "CONFIG_SPUC_MAIN_LVGL_NONBLOCKING=y",
+                "CONFIG_SPUC_MAIN_LVGL_UI_APPLY=y",
+                "CONFIG_SPUC_MAIN_LVGL_UI_CONTENT=y",
+                "CONFIG_SPUC_DIAG_OPUS_PLACEMENT=y",
+                "CONFIG_SPUC_OPUS_PIN_CORE1=y",
+                "CONFIG_SPUC_EXPRESSIONS=y",
+                "CONFIG_SPUC_EXPRESSIONS_DIAG=y"
+            ]
         }
     ]
 }

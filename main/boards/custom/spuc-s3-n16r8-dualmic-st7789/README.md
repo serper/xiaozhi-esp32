@@ -414,3 +414,21 @@ Validado físicamente (candidata con `DISPLAY_OFFSET_Y = 80`, commit `33ed1a1698
 modo 3, giro 180°, `MIRROR_X`/`MIRROR_Y` en `true`, `SWAP_XY` en `false`, offsets X 0 / Y 80, sin
 desplazamiento ni corrupción visible, con cables Dupont de 20 cm; audio y conversación correctos.
 Informe, manifiestos y hashes de las dos instalaciones: `docs/esp32s3-voice-display-validation.md`.
+
+## Variante experimental `-expressions-1`: cara animada (ojos)
+
+`spuc-s3-n16r8-dualmic-st7789-expressions-1` tiene exactamente las opciones de
+`-display-rot180-spi40` más `CONFIG_SPUC_EXPRESSIONS=y` y `CONFIG_SPUC_EXPRESSIONS_DIAG=y`. Ambas
+opciones están desactivadas por defecto; con ellas desactivadas la imagen no cambia.
+
+- `ExpressionDisplay` (`expression_display.{h,cc}`) hereda de `SpiLcdDisplay` y sustituye el emoji
+  clásico por dos ojos. El texto, el estado y las barras se dibujan como antes.
+- La lógica es `expr::ExpressionModel` y el dibujo `expr::EyesRenderer` (nueve objetos LVGL
+  persistentes) con `expr::ExpressionDriver` (un `lv_timer` en la tarea LVGL), en
+  `main/display/expression/`.
+- No se tocan `Application`, `ScreenUpdates`, audio, protocolos, red, prioridades, afinidades ni SPI.
+- Con `CONFIG_SPUC_EXPRESSIONS_DIAG`, una línea `SpucExpr: expr ...` cada 10 s con el coste
+  (render por CPU, duración de la callback de volcado, esperas de volcado, retención del lock fuera
+  de la tarea LVGL, píxeles enviados y áreas invalidadas).
+
+Diseño y resultados: `docs/esp32s3-voice-expressions-design.md`. No validada en el dispositivo.

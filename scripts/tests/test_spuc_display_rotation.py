@@ -68,7 +68,7 @@ class PanelCompensationTests(unittest.TestCase):
         self.assertNotIn("set_gap", ctor)
         board = re.sub(r"//.*", "", (BOARD / "spuc_s3_board.cc").read_text())
         self.assertNotIn("set_gap", board)  # a gap here would double the 80 rows
-        self.assertEqual(len(re.findall(r"DISPLAY_OFFSET_X,\s*DISPLAY_OFFSET_Y", board)), 3)  # log, SpiLcdDisplay, suppressed variant
+        self.assertEqual(len(re.findall(r"DISPLAY_OFFSET_X,\s*DISPLAY_OFFSET_Y", board)), 4)  # log, SpiLcdDisplay, suppressed, expressions
         refr = (ROOT / "managed_components/lvgl__lvgl/src/core/lv_refr.c")
         if refr.exists():  # managed component is not versioned
             self.assertIn("area->y1 + disp->offset_y", refr.read_text())
@@ -81,7 +81,7 @@ class BoardWiringTests(unittest.TestCase):
     def test_config_values_reach_the_spi_io_and_the_display(self):
         self.assertIn("io.spi_mode = DISPLAY_SPI_MODE;", self.source)
         self.assertIn("io.pclk_hz = DISPLAY_SPI_HZ;", self.source)
-        self.assertEqual(self.source.count("DISPLAY_MIRROR_X,"), 3)  # log, SpiLcdDisplay, suppressed variant
+        self.assertEqual(self.source.count("DISPLAY_MIRROR_X,"), 4)  # log, SpiLcdDisplay, suppressed, expressions
         self.assertIn("DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);", self.source)
 
     def test_no_manual_orientation_commands(self):

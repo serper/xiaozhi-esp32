@@ -1417,6 +1417,30 @@ config SPUC_MAIN_LVGL_UI_CONTENT
         dropped. Requires the default message style (single chat line). Priorities,
         affinities, SPI, LVGL and audio parameters unchanged.
 
+config SPUC_EXPRESSIONS
+    bool "SPuC expressive eyes: animated face drawn by LVGL (experimental)"
+    depends on BOARD_TYPE_SPUC_S3_N16R8_DUALMIC_ST7789 && SPUC_MAIN_LVGL_UI_CONTENT
+    depends on !SPUC_LCD_SUPPRESS_REFRESH && !SPUC_LCD_DIAGNOSTIC && !SPUC_ROW_DIAGNOSTIC
+    default n
+    help
+        Replaces the classic emoji by an animated face (ExpressionModel, EyesRenderer and
+        ExpressionDisplay). The face is driven by the emotions, transcripts and notifications
+        that already reach the display, and by the device state; it is drawn by an LVGL timer
+        in the LVGL task with nine persistent objects, no PNG, canvas or animation objects,
+        and it does not refresh while the face is still. Text, status and bars are unchanged.
+        Application, ScreenUpdates, audio, protocols, network, priorities, affinities and
+        SPI parameters are not touched. Off by default.
+
+config SPUC_EXPRESSIONS_DIAG
+    bool "SPuC expressive eyes: measure what drawing the face costs"
+    depends on SPUC_EXPRESSIONS
+    default n
+    help
+        Logs every 10 s the CPU time of the timer callback and of rendering, the duration of
+        the flush callback (not the DMA time) and of the waits for a previous flush, the
+        display lock held by callers outside the LVGL task, the pixels sent to the panel and
+        the invalidated areas. Costs a few timestamps per frame.
+
 config SPUC_DIAG_2K6
     bool "SPuC 2K.6d-diag: timeline around slow or lossy Speaking closes"
     depends on SPUC_MAIN_LVGL_UI_CONTENT && SPUC_DIAG_2K2

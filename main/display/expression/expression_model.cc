@@ -110,6 +110,16 @@ ExpressionModel::ExpressionModel(const Config& config, uint32_t seed)
         cfg_.saccade_max_ms = cfg_.saccade_min_ms;
 }
 
+bool ExpressionModel::KnowsEmotion(const char* name) {
+    if (name == nullptr)
+        return false;
+    for (const EmotionEntry& e : kEmotions) {
+        if (std::strcmp(e.name, name) == 0)
+            return true;
+    }
+    return false;
+}
+
 const char* ExpressionModel::VisualName(Visual v) {
     switch (v) {
         case Visual::kIdle:

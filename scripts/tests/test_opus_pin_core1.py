@@ -26,6 +26,7 @@ HELPER = ROOT / "main/audio/opus_task_affinity.h"
 SERVICE = ROOT / "main/audio/audio_service.cc"
 VARIANT = "spuc-s3-n16r8-dualmic-st7789-2k6f-opus-core1"
 VARIANT_DISPLAY = "spuc-s3-n16r8-dualmic-st7789-display-rot180-spi40"  # same options as 2K.6f, new display settings
+VARIANT_EXPR = "spuc-s3-n16r8-dualmic-st7789-expressions-1"  # display-rot180-spi40 + the expressive face
 BASE = "spuc-s3-n16r8-dualmic-st7789-2k6e-opus-obs"
 FLAG = "CONFIG_SPUC_OPUS_PIN_CORE1"
 
@@ -162,7 +163,7 @@ class ContractTests(unittest.TestCase):
                   for b in json.loads((BOARD / "config.json").read_text())["builds"]}
         self.assertEqual(builds[VARIANT], builds[BASE] + [FLAG + "=y"])
         for name, opts in builds.items():
-            self.assertEqual(FLAG + "=y" in opts, name in (VARIANT, VARIANT_DISPLAY), name)
+            self.assertEqual(FLAG + "=y" in opts, name in (VARIANT, VARIANT_DISPLAY, VARIANT_EXPR), name)
 
     def test_off_keeps_original_on_only_swaps_the_call(self):
         s = SERVICE.read_text()

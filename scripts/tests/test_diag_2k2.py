@@ -392,7 +392,7 @@ class DiagContractTests(unittest.TestCase):
             self.assertEqual("CONFIG_SPUC_DIAG_2K2=y" in opts,
                              name in (VARIANT, "spuc-s3-n16r8-dualmic-st7789-2k3-lvgl",
                                       "spuc-s3-n16r8-dualmic-st7789-2k4-lvgl-ui",
-                                      "spuc-s3-n16r8-dualmic-st7789-2k5-lvgl-content", "spuc-s3-n16r8-dualmic-st7789-2k6d-diag", "spuc-s3-n16r8-dualmic-st7789-2k6d-sched-diag", "spuc-s3-n16r8-dualmic-st7789-2k6e-opus-obs", "spuc-s3-n16r8-dualmic-st7789-2k6f-opus-core1", "spuc-s3-n16r8-dualmic-st7789-display-rot180-spi40"), name)
+                                      "spuc-s3-n16r8-dualmic-st7789-2k5-lvgl-content", "spuc-s3-n16r8-dualmic-st7789-2k6d-diag", "spuc-s3-n16r8-dualmic-st7789-2k6d-sched-diag", "spuc-s3-n16r8-dualmic-st7789-2k6e-opus-obs", "spuc-s3-n16r8-dualmic-st7789-2k6f-opus-core1", "spuc-s3-n16r8-dualmic-st7789-display-rot180-spi40", "spuc-s3-n16r8-dualmic-st7789-expressions-1"), name)
 
 
 if __name__ == "__main__":

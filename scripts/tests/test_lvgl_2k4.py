@@ -309,7 +309,7 @@ class Lvgl2k4ContractTests(unittest.TestCase):
         self.assertEqual(set(builds[BASE]) - set(builds[VARIANT]), set())
         for name, opts in builds.items():
             self.assertEqual("CONFIG_SPUC_MAIN_LVGL_UI_APPLY=y" in opts,
-                             name in (VARIANT, "spuc-s3-n16r8-dualmic-st7789-2k5-lvgl-content", "spuc-s3-n16r8-dualmic-st7789-2k6d-diag", "spuc-s3-n16r8-dualmic-st7789-2k6d-sched-diag", "spuc-s3-n16r8-dualmic-st7789-2k6e-opus-obs", "spuc-s3-n16r8-dualmic-st7789-2k6f-opus-core1", "spuc-s3-n16r8-dualmic-st7789-display-rot180-spi40"), name)
+                             name in (VARIANT, "spuc-s3-n16r8-dualmic-st7789-2k5-lvgl-content", "spuc-s3-n16r8-dualmic-st7789-2k6d-diag", "spuc-s3-n16r8-dualmic-st7789-2k6d-sched-diag", "spuc-s3-n16r8-dualmic-st7789-2k6e-opus-obs", "spuc-s3-n16r8-dualmic-st7789-2k6f-opus-core1", "spuc-s3-n16r8-dualmic-st7789-display-rot180-spi40", "spuc-s3-n16r8-dualmic-st7789-expressions-1"), name)
 
 
 if __name__ == "__main__":

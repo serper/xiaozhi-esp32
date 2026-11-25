@@ -167,6 +167,8 @@ public:
     const Stats& stats() const { return stats_; }
     const Config& config() const { return cfg_; }
 
+    // True for the emotion names the model understands (moods, alert and system names).
+    static bool KnowsEmotion(const char* name);
     static const char* VisualName(Visual v);
     // Lower number = higher priority.
     static uint8_t Priority(Visual v);

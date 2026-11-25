@@ -1006,6 +1006,13 @@ file(GLOB BOARD_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_DIR}/*.c
 )
 list(APPEND SOURCES ${BOARD_SOURCES})
+if(CONFIG_SPUC_EXPRESSIONS)
+    list(APPEND SOURCES
+        "display/expression/expression_model.cc"
+        "display/expression/eyes_renderer.cc"
+        "display/expression/expression_driver.cc"
+    )
+endif()
 
 # Select one audio engine for each chip family
 if(CONFIG_IDF_TARGET_ESP32S3 OR CONFIG_IDF_TARGET_ESP32P4 OR CONFIG_IDF_TARGET_ESP32S31)

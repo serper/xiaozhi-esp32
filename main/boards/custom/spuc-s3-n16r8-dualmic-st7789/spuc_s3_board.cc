@@ -7,6 +7,9 @@
 #if CONFIG_SPUC_LCD_SUPPRESS_REFRESH
 #include "lcd_refresh_suppression.h"
 #endif
+#if CONFIG_SPUC_EXPRESSIONS
+#include "expression_display.h"
+#endif
 #if CONFIG_SPUC_BOOT_WIFI_CONFIG
 #include "boot_wifi_config_button.h"
 #endif
@@ -87,6 +90,10 @@ public:
         display_ = new spuc::RefreshSuppressedLcdDisplay(
             panel_io, panel, DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y,
             DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
+#elif CONFIG_SPUC_EXPRESSIONS
+        display_ = new spuc::ExpressionDisplay(panel_io, panel, DISPLAY_WIDTH, DISPLAY_HEIGHT,
+                                               DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y, DISPLAY_MIRROR_X,
+                                               DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
 #else
         display_ = new SpiLcdDisplay(panel_io, panel, DISPLAY_WIDTH, DISPLAY_HEIGHT,
                                      DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y, DISPLAY_MIRROR_X,
