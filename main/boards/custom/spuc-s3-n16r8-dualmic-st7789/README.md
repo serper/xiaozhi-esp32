@@ -431,4 +431,5 @@ opciones están desactivadas por defecto; con ellas desactivadas la imagen no ca
   (render por CPU, duración de la callback de volcado, esperas de volcado, retención del lock fuera
   de la tarea LVGL, píxeles enviados y áreas invalidadas).
 
-Diseño y resultados: `docs/esp32s3-voice-expressions-design.md`. No validada en el dispositivo.
+Diseño y resultados: `docs/esp32s3-voice-expressions-design.md`. Primera prueba física
+(imagen `aa7b3d93…`, commit `35f9b11`) satisfactoria: `docs/esp32s3-voice-expressions-validation.md`.
