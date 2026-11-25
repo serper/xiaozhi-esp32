@@ -395,15 +395,16 @@ registra con un log de error; como antes, no hay reintento. Informe:
 `DISPLAY_SPI_HZ` pasa de 1 MHz a 40 MHz y `DISPLAY_MIRROR_X`/`DISPLAY_MIRROR_Y` a `true`
 (`DISPLAY_SWAP_XY` sigue en `false` y el modo SPI en 3). El giro lo aplica el camino existente:
 `SpiLcdDisplay` entrega los indicadores a `esp_lvgl_port`, que llama a `esp_lcd_panel_mirror()`.
-No se envía ningún comando SPI a mano, y los offsets no cambian.
+No se envía ningún comando SPI a mano.
 
 La línea `SpucLCD` del arranque informa ahora de `mirror_x`, `mirror_y`, `swap_xy`, el offset y el
 giro resultante, en lugar de un `rotation=0` fijo.
 
-Las variantes anteriores comparten este `config.h`, así que también heredan los 40 MHz y el giro, y
-`-row-diagnostic` deja de compilar: su `static_assert` exige 1 MHz. Hay que decidir si se relaja
-(`static_assert(DISPLAY_SPI_MODE == 3)`) o si esa variante se retira.
+Las variantes anteriores comparten este `config.h`, así que también heredan los 40 MHz, el giro y el
+offset. `-row-diagnostic` sigue compilando: su `static_assert` solo exige el modo SPI 3.
 
-En un ST7789 con RAM de 240 × 320 y un panel de 240 × 240, el espejo vertical puede desplazar la
-imagen 80 filas (hace falta entonces un offset Y de 80). Si en la prueba física se ve la imagen
-cortada o desplazada, ese es el ajuste a probar.
+La prueba física con offset 0 mostró la imagen desplazada hacia arriba. La RAM del ST7789 es de
+240 × 320 y el panel de 240 × 240; con MADCTL MY la ventana visible son las últimas 240 filas de
+RAM, así que `DISPLAY_OFFSET_Y = 80` (y `DISPLAY_OFFSET_X = 0`). `SpiLcdDisplay` lo aplica con
+`lv_display_set_offset()`, que suma el offset al área de cada volcado; no se usa
+`esp_lcd_panel_set_gap()` para no duplicarlo. Pendiente de confirmar en el módulo.

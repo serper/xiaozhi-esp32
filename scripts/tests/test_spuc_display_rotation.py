@@ -2,7 +2,7 @@
 
 The rotation is applied by the existing path: SpiLcdDisplay passes mirror_x/mirror_y/swap_xy to
 esp_lvgl_port, which calls esp_lcd_panel_swap_xy() and esp_lcd_panel_mirror(). The board must not
-send manual SPI commands for it. Mode 3, the pins, the offsets, the colour inversion and the audio
+send manual SPI commands for it. Mode 3, the pins, the colour inversion and the audio
 configuration stay as they were in esp32s3-voice-v1.0.0.
 """
 import re
@@ -32,12 +32,46 @@ class DisplayConfigTests(unittest.TestCase):
         expected = {"DISPLAY_MOSI": "GPIO_NUM_8", "DISPLAY_CLK": "GPIO_NUM_9", "DISPLAY_DC": "GPIO_NUM_12",
                     "DISPLAY_RST": "GPIO_NUM_13", "DISPLAY_BLK": "GPIO_NUM_10", "DISPLAY_WIDTH": "240",
                     "DISPLAY_HEIGHT": "240", "DISPLAY_SPI_MODE": "3", "DISPLAY_OFFSET_X": "0",
-                    "DISPLAY_OFFSET_Y": "0", "DISPLAY_INVERT_COLOR": "true", "AUDIO_SAMPLE_RATE": "16000",
+                    "DISPLAY_INVERT_COLOR": "true", "AUDIO_SAMPLE_RATE": "16000",
                     "AUDIO_MIC_BCLK": "GPIO_NUM_18", "AUDIO_MIC_WS": "GPIO_NUM_7", "AUDIO_MIC_DIN": "GPIO_NUM_17",
                     "AUDIO_SPK_BCLK": "GPIO_NUM_14", "AUDIO_SPK_WS": "GPIO_NUM_15", "AUDIO_SPK_DOUT": "GPIO_NUM_16",
                     "BOOT_BUTTON_GPIO": "GPIO_NUM_0", "AUDIO_REFERENCE_DELAY_US": "0"}
         for key, value in expected.items():
             self.assertEqual(c.get(key), value, key)
+
+
+class PanelCompensationTests(unittest.TestCase):
+    """ST7789 RAM is 240x320 but the panel is 240x240; MADCTL MY flips which RAM rows are visible."""
+    RAM_H, RAM_W = 320, 240
+
+    def test_offsets_compensate_the_mirrored_240x320_ram(self):
+        c = constants()
+        self.assertEqual(c["DISPLAY_OFFSET_X"], "0")
+        self.assertEqual(c["DISPLAY_OFFSET_Y"], "80")
+        # Still the validated orientation and clock.
+        self.assertEqual((c["DISPLAY_MIRROR_X"], c["DISPLAY_MIRROR_Y"], c["DISPLAY_SWAP_XY"]), ("true", "true", "false"))
+        self.assertEqual((c["DISPLAY_SPI_HZ"], c["DISPLAY_SPI_MODE"]), ("40000000", "3"))
+
+    def test_model_every_logical_row_lands_on_the_panel_exactly_once(self):
+        c = constants()
+        off, h = int(c["DISPLAY_OFFSET_Y"]), int(c["DISPLAY_HEIGHT"])
+        shown = lambda o: [self.RAM_H - 1 - (y + o) for y in range(h)]  # MY: RAM row r is shown at 319-r
+        rows = shown(off)
+        self.assertEqual(sorted(rows), list(range(h)))  # full panel, no row lost or duplicated
+        self.assertTrue(any(not 0 <= r < h for r in shown(0)))  # offset 0 loses 80 rows (the observed shift)
+        self.assertEqual(sum(0 <= r < h for r in shown(0)), h - 80)
+
+    def test_the_offset_is_applied_once_through_lvgl_and_not_through_a_panel_gap(self):
+        display = (ROOT / "main/display/lcd_display.cc").read_text()
+        ctor = display[display.index("SpiLcdDisplay::SpiLcdDisplay("):display.index("// RGB LCD implementation")]
+        self.assertIn("lv_display_set_offset(display_, offset_x, offset_y);", ctor)
+        self.assertNotIn("set_gap", ctor)
+        board = re.sub(r"//.*", "", (BOARD / "spuc_s3_board.cc").read_text())
+        self.assertNotIn("set_gap", board)  # a gap here would double the 80 rows
+        self.assertEqual(len(re.findall(r"DISPLAY_OFFSET_X,\s*DISPLAY_OFFSET_Y", board)), 3)  # log, SpiLcdDisplay, suppressed variant
+        refr = (ROOT / "managed_components/lvgl__lvgl/src/core/lv_refr.c")
+        if refr.exists():  # managed component is not versioned
+            self.assertIn("area->y1 + disp->offset_y", refr.read_text())
 
 
 class BoardWiringTests(unittest.TestCase):

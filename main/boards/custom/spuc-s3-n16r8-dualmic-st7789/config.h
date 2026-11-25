@@ -21,9 +21,11 @@ constexpr int DISPLAY_WIDTH = 240;
 constexpr int DISPLAY_HEIGHT = 240;
 constexpr int DISPLAY_SPI_HZ = 40000000;
 constexpr int DISPLAY_SPI_MODE = 3;
-// Initial panel assumptions; verify these on the actual module in phase 2B.
+// The ST7789 frame memory is 240x320 and this panel shows 240x240. With MADCTL MY (mirror_y) the
+// visible window is the last 240 RAM rows, so rows are shifted by 80 (measured on the module:
+// the image sat too high with offset 0). SpiLcdDisplay applies it through lv_display_set_offset().
 constexpr int DISPLAY_OFFSET_X = 0;
-constexpr int DISPLAY_OFFSET_Y = 0;
+constexpr int DISPLAY_OFFSET_Y = 80;
 constexpr bool DISPLAY_INVERT_COLOR = true;
 constexpr bool DISPLAY_MIRROR_X = true;
 constexpr bool DISPLAY_MIRROR_Y = true;
