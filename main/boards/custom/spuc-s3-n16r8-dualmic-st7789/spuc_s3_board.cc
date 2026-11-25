@@ -18,6 +18,20 @@
 #include <esp_log.h>
 #include <esp_psram.h>
 
+namespace {
+// Orientation implied by the panel flags that SpiLcdDisplay hands to esp_lvgl_port, which applies
+// them with esp_lcd_panel_swap_xy()/esp_lcd_panel_mirror(). No manual SPI command is sent here.
+constexpr const char* DisplayRotationName() {
+    if (DISPLAY_SWAP_XY)
+        return "custom";
+    if (!DISPLAY_MIRROR_X && !DISPLAY_MIRROR_Y)
+        return "0";
+    if (DISPLAY_MIRROR_X && DISPLAY_MIRROR_Y)
+        return "180";
+    return "mirrored";
+}
+}  // namespace
+
 class SpucS3Board : public WifiBoard {
 public:
     SpucS3Board() {
@@ -48,8 +62,10 @@ public:
         panel_config.bits_per_pixel = 16;
         ESP_LOGI("SpucLCD",
                  "SPI2 mode=%d hz=%d CS=NC MOSI=8 CLK=9 DC=12 RST=13 BLK=10; "
-                 "RGB565 RGB invert=1 gap=0,0 rotation=0",
-                 DISPLAY_SPI_MODE, DISPLAY_SPI_HZ);
+                 "RGB565 RGB invert=%d offset=%d,%d mirror_x=%d mirror_y=%d swap_xy=%d rotation=%s",
+                 DISPLAY_SPI_MODE, DISPLAY_SPI_HZ, DISPLAY_INVERT_COLOR, DISPLAY_OFFSET_X,
+                 DISPLAY_OFFSET_Y, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY,
+                 DisplayRotationName());
         esp_lcd_panel_handle_t panel = nullptr;
         ESP_ERROR_CHECK(esp_lcd_new_panel_st7789(panel_io, &panel_config, &panel));
         ESP_ERROR_CHECK(esp_lcd_panel_reset(panel));

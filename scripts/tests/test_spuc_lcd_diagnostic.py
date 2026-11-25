@@ -59,7 +59,7 @@ void heap_caps_free(void*);
             source = directory / "lcd.cc"
             source.write_text((ROOT / "scripts/tests/fixtures/spuc_lcd_driver.cc").read_text())
             binary = directory / "lcd-test"
-            for mode, hz, flags in [(3, 1000000, [])]:
+            for mode, hz, flags in [(3, 40000000, [])]:
                 with self.subTest(mode=mode, hz=hz):
                     subprocess.run([
                         "c++", "-std=c++23", "-Wall", "-Wextra", "-Werror",

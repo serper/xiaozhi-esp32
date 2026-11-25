@@ -6,7 +6,7 @@
 
 static_assert(DISPLAY_MOSI == 8 && DISPLAY_CLK == 9 && DISPLAY_DC == 12);
 #ifndef TEST_SPI_HZ
-#define TEST_SPI_HZ 1000000
+#define TEST_SPI_HZ 40000000
 #define TEST_SPI_MODE 3
 #endif
 static_assert(DISPLAY_RST == 13 && DISPLAY_BLK == 10 && DISPLAY_SPI_HZ == TEST_SPI_HZ);

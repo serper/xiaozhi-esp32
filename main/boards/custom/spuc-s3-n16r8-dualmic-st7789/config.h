@@ -19,14 +19,14 @@ constexpr gpio_num_t DISPLAY_BLK = GPIO_NUM_10;
 constexpr gpio_num_t BOOT_BUTTON_GPIO = GPIO_NUM_0;
 constexpr int DISPLAY_WIDTH = 240;
 constexpr int DISPLAY_HEIGHT = 240;
-constexpr int DISPLAY_SPI_HZ = 1000000;
+constexpr int DISPLAY_SPI_HZ = 40000000;
 constexpr int DISPLAY_SPI_MODE = 3;
 // Initial panel assumptions; verify these on the actual module in phase 2B.
 constexpr int DISPLAY_OFFSET_X = 0;
 constexpr int DISPLAY_OFFSET_Y = 0;
 constexpr bool DISPLAY_INVERT_COLOR = true;
-constexpr bool DISPLAY_MIRROR_X = false;
-constexpr bool DISPLAY_MIRROR_Y = false;
+constexpr bool DISPLAY_MIRROR_X = true;
+constexpr bool DISPLAY_MIRROR_Y = true;
 constexpr bool DISPLAY_SWAP_XY = false;
 
 // Additional acoustic/DMA alignment, deliberately uncalibrated until phase 2B.
