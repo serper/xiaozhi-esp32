@@ -387,3 +387,23 @@ mismo nombre, pila, prioridad (2) y orden de creación. No cambia la afinidad de
 Las sondas de 2K.6e (`opusp`, G-O, D2K2) siguen midiendo lo observado. Un fallo de creación se
 registra con un log de error; como antes, no hay reintento. Informe:
 `docs/esp32s3-n16r8-dual-mic-phase2k6f-opus-core1.md`.
+
+## Variante `-display-rot180-spi40`: pantalla girada 180° y SPI a 40 MHz
+
+`spuc-s3-n16r8-dualmic-st7789-display-rot180-spi40` tiene exactamente las opciones de
+`-2k6f-opus-core1` (la base de `esp32s3-voice-v1.0.0`). Lo único que cambia está en `config.h`:
+`DISPLAY_SPI_HZ` pasa de 1 MHz a 40 MHz y `DISPLAY_MIRROR_X`/`DISPLAY_MIRROR_Y` a `true`
+(`DISPLAY_SWAP_XY` sigue en `false` y el modo SPI en 3). El giro lo aplica el camino existente:
+`SpiLcdDisplay` entrega los indicadores a `esp_lvgl_port`, que llama a `esp_lcd_panel_mirror()`.
+No se envía ningún comando SPI a mano, y los offsets no cambian.
+
+La línea `SpucLCD` del arranque informa ahora de `mirror_x`, `mirror_y`, `swap_xy`, el offset y el
+giro resultante, en lugar de un `rotation=0` fijo.
+
+Las variantes anteriores comparten este `config.h`, así que también heredan los 40 MHz y el giro, y
+`-row-diagnostic` deja de compilar: su `static_assert` exige 1 MHz. Hay que decidir si se relaja
+(`static_assert(DISPLAY_SPI_MODE == 3)`) o si esa variante se retira.
+
+En un ST7789 con RAM de 240 × 320 y un panel de 240 × 240, el espejo vertical puede desplazar la
+imagen 80 filas (hace falta entonces un offset Y de 80). Si en la prueba física se ve la imagen
+cortada o desplazada, ese es el ajuste a probar.

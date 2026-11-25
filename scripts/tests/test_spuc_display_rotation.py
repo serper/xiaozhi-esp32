@@ -88,6 +88,19 @@ class BoardWiringTests(unittest.TestCase):
         self.assertEqual(body.count("return"), 4)
 
 
+class VariantTests(unittest.TestCase):
+    def test_new_variant_has_exactly_the_options_of_the_validated_one(self):
+        import json
+        builds = {b["name"]: b["sdkconfig_append"]
+                  for b in json.loads((BOARD / "config.json").read_text())["builds"]}
+        stable = builds["spuc-s3-n16r8-dualmic-st7789-2k6f-opus-core1"]
+        new = builds["spuc-s3-n16r8-dualmic-st7789-display-rot180-spi40"]
+        self.assertEqual(new, stable)  # same list, same order: only config.h differs
+        self.assertIn("CONFIG_SPUC_OPUS_PIN_CORE1=y", new)
+        self.assertIn("CONFIG_SPUC_DIAG_OPUS_PLACEMENT=y", new)
+        self.assertEqual(list(builds).count("spuc-s3-n16r8-dualmic-st7789-display-rot180-spi40"), 1)
+
+
 class DisplayPathTests(unittest.TestCase):
     def test_existing_path_applies_mirror_through_the_lvgl_port(self):
         display = (ROOT / "main/display/lcd_display.cc").read_text()

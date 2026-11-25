@@ -22,6 +22,7 @@ K6 = "spuc-s3-n16r8-dualmic-st7789-2k6d-diag"
 K6S = "spuc-s3-n16r8-dualmic-st7789-2k6d-sched-diag"
 K6E = "spuc-s3-n16r8-dualmic-st7789-2k6e-opus-obs"
 K6F = "spuc-s3-n16r8-dualmic-st7789-2k6f-opus-core1"
+KDISP = "spuc-s3-n16r8-dualmic-st7789-display-rot180-spi40"
 
 PROGRAM = r"""
 #include "boot_wifi_config_model.h"
@@ -293,9 +294,9 @@ class BuildChainTests(unittest.TestCase):
     def test_other_variants_do_not_enable_the_option(self):
         for build in json.loads((BOARD / "config.json").read_text())["builds"]:
             enabled = "CONFIG_SPUC_BOOT_WIFI_CONFIG=y" in build["sdkconfig_append"]
-            self.assertEqual(enabled, build["name"] in (VARIANT, VARIANT + "-2j1", K2, K2D, K3, K4, K5, K6, K6S, K6E, K6F), build["name"])
+            self.assertEqual(enabled, build["name"] in (VARIANT, VARIANT + "-2j1", K2, K2D, K3, K4, K5, K6, K6S, K6E, K6F, KDISP), build["name"])
             sync = "CONFIG_SPUC_BOOT_WIFI_CONFIG_SYNC_CLOSE=y" in build["sdkconfig_append"]
-            self.assertEqual(sync, build["name"] in (VARIANT + "-2j1", K2, K2D, K3, K4, K5, K6, K6S, K6E, K6F), build["name"])
+            self.assertEqual(sync, build["name"] in (VARIANT + "-2j1", K2, K2D, K3, K4, K5, K6, K6S, K6E, K6F, KDISP), build["name"])
 
     def test_kconfig_default_off_and_board_scoped(self):
         text = (ROOT / "main/Kconfig.projbuild").read_text()
