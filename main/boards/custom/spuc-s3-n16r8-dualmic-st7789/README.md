@@ -407,4 +407,10 @@ La prueba física con offset 0 mostró la imagen desplazada hacia arriba. La RAM
 240 × 320 y el panel de 240 × 240; con MADCTL MY la ventana visible son las últimas 240 filas de
 RAM, así que `DISPLAY_OFFSET_Y = 80` (y `DISPLAY_OFFSET_X = 0`). `SpiLcdDisplay` lo aplica con
 `lv_display_set_offset()`, que suma el offset al área de cada volcado; no se usa
-`esp_lcd_panel_set_gap()` para no duplicarlo. Pendiente de confirmar en el módulo.
+`esp_lcd_panel_set_gap()` para no duplicarlo.
+
+Validado físicamente (candidata con `DISPLAY_OFFSET_Y = 80`, commit `33ed1a169807dfe441efea3dc1de0f71dcf74ee2`,
+`xiaozhi.bin` SHA-256 `6e10dba783ff7c842728ec93b015d1281982a7469054cc0b38c56beaf97259f1`): SPI a 40 MHz
+modo 3, giro 180°, `MIRROR_X`/`MIRROR_Y` en `true`, `SWAP_XY` en `false`, offsets X 0 / Y 80, sin
+desplazamiento ni corrupción visible, con cables Dupont de 20 cm; audio y conversación correctos.
+Informe, manifiestos y hashes de las dos instalaciones: `docs/esp32s3-voice-display-validation.md`.
