@@ -1,6 +1,6 @@
 # SPuC Voice — motor de expresiones: auditoría, modelo y diseño de integración
 
-Estado: **etapa 1 (modelo offline)**. Rama `dev/spuc-expressions`, creada desde el tag
+Estado: **etapa 3 (renderer offline, imagen candidata compilada, sin prueba física)**. Rama `dev/spuc-expressions`, creada desde el tag
 `esp32s3-voice-v1.1.0`. No hay cambios en LVGL, en el firmware ni en el hardware: el modelo todavía
 no está en `main/CMakeLists.txt`. Este documento recoge la auditoría de `emote_display`, la API y la
 máquina de estados del `ExpressionModel`, sus tests y el diseño de integración con `ScreenUpdates`
@@ -284,8 +284,134 @@ un buzón de un solo valor para que la tarea LVGL la consuma; eso se diseña en 
 | Etapa | Contenido | Estado |
 |---|---|---|
 | 1 | `ExpressionModel` y tests de host | hecha (este documento) |
-| 2 | Revisión de este diseño | pendiente de aprobación |
-| 3 | `EyesRenderer`, `ExpressionDisplay`, Kconfig y variante, con prueba en host con LVGL real y un volcado simulado que cuenta píxeles sucios por fotograma | no iniciada |
-| 4 | Compilación, tamaño y comparación de ELF (audio, kernel y red idénticos) | no iniciada |
+| 2 | Revisión de este diseño | aprobada |
+| 3 | `EyesRenderer`, `ExpressionDisplay`, Kconfig y variante, con prueba en host con LVGL real y un volcado simulado que cuenta píxeles sucios por fotograma | hecha (sección 8) |
+| 4 | Compilación, tamaño y comparación de ELF (audio, kernel y red idénticos) | hecha (sección 8) |
 | 5 | Medidas y prueba física con instrumentación, con tu autorización | no iniciada |
 | 6 | Regulador de FPS e interfaz de escenas | no iniciada |
+
+## 8. Etapa 3: renderer, integración y resultados offline
+
+Commit `35f9b11089e79b87173c2b68ac805ed2e0b1c8fa` en `dev/spuc-expressions`.
+
+### 8.1 Qué se implementó
+
+| Pieza | Fichero | Papel |
+|---|---|---|
+| `expr::EyesRenderer` | `main/display/expression/eyes_renderer.{h,cc}` | 9 objetos LVGL creados una vez: contenedor y, por ojo, cuerpo, pupila, párpado superior y párpado inferior. `Apply()` solo llama a LVGL por las propiedades que cambiaron |
+| `expr::ExpressionDriver` | `main/display/expression/expression_driver.{h,cc}` | Un `lv_timer` en la tarea LVGL: estado del dispositivo → `Step` → `Apply` → periodo = `NextWakeDelay` (como máximo 1 s). Eventos del display LVGL para las medidas. Regulador de coste |
+| `spuc::ExpressionDisplay` | `main/boards/custom/spuc-s3-n16r8-dualmic-st7789/expression_display.{h,cc}` | Subclase de `SpiLcdDisplay`. `SetEmotion`, `SetChatMessage`, `ShowNotification`, `SetStatus` y `SetTheme` llaman primero a la clase base (salvo `SetEmotion`, que ya no carga el emoji) y luego alimentan el modelo con el lock tomado |
+| Kconfig | `SPUC_EXPRESSIONS`, `SPUC_EXPRESSIONS_DIAG` | Ambos `default n`; dependen de `SPUC_MAIN_LVGL_UI_CONTENT` |
+| Variante | `spuc-s3-n16r8-dualmic-st7789-expressions-1` | Opciones de `-display-rot180-spi40` más las dos anteriores |
+
+Cambios de diseño respecto a la sección 5, por lo que salió en las pruebas:
+
+- **Párpado superior inclinado.** `lv_line` no sirve: LVGL corta los extremos de una línea ancha
+  e inclinada con la normal de la línea, y con una banda más ancha que larga desaparece casi entera
+  (se vio en píxeles reales). El párpado es ahora un objeto sin estilo que dibuja en
+  `LV_EVENT_DRAW_MAIN` un rectángulo hasta la esquina más alta y un triángulo para la inclinación.
+  Siguen siendo 9 objetos persistentes, sin canvas, imágenes ni transformaciones.
+- **`SetStatus` despierta la cara.** La aplicación escribe un estado con cada cambio de estado, así
+  que el sondeo del temporizador bajó de 200 ms a 1 s.
+- **Render por CPU.** LVGL envía `RENDER_START`/`RENDER_READY` alrededor de todas las tiras de un
+  refresco, incluidos los volcados y sus esperas. El render se calcula como ese intervalo menos las
+  callbacks de volcado y las esperas que contiene.
+- **Regulador.** Si el p90 de 20 refrescos pasa de 25 ms, baja a 10 FPS y apaga el movimiento
+  continuo. A los 5 s vuelve a intentar el ritmo normal, y se degrada de nuevo si sigue lento.
+
+### 8.2 Contexto y lock
+
+- Todas las llamadas que tocan objetos de la cara o su temporizador se hacen con el lock del display
+  tomado. Los métodos sobrescritos lo toman ellos mismos (el mutex es recursivo), así que también es
+  seguro llamarlos desde otra tarea.
+- Los escritores de `ScreenUpdates` (tarea principal, protocolo) siguen sin tomar el lock y sin
+  esperar: la cara solo recibe llamadas de quien ya dibuja.
+- El único acceso a `Application` es la lectura atómica de `GetDeviceState()`.
+
+### 8.3 Pruebas de host (`scripts/tests/test_expression_renderer.py`)
+
+El código de producción (`ExpressionDisplay`, driver, renderer, modelo) y el `ScreenUpdates` real
+se ejecutan con el renderer real de LVGL 9.5. Son simulados: el panel (registra cada área volcada
+en un framebuffer), el reloj, el estado del dispositivo y la clase base `SpiLcdDisplay`
+(`scripts/tests/fixtures/expression_stubs/`). Varias funciones de LVGL se envuelven con `--wrap`
+para contar asignaciones y comprobar que el lock está tomado.
+
+| Escenario | Qué comprueba |
+|---|---|
+| `create` | 9 objetos, creados una vez (300 ciclos de estados, emociones y avisos sin crear ninguno más); un segundo `Init` se rechaza; la cara queda detrás de las barras; la clase base sigue recibiendo los textos; el emoji clásico no se carga |
+| `layout` | ojos simétricos; inclinación a cada lado; parpadeo completo; geometría dentro de la pantalla en 30 000 pasos |
+| `pixels` | colores y formas en píxeles reales: reposo, escuchando, pensando (por STT), hablando, enfadado (esquina interior tapada, exterior abierta), error, notificación |
+| `blink` | los ojos se cierran del todo y se abren; 6,4 propiedades por fotograma de parpadeo (solo párpados) |
+| `static` | 10 s con la cara quieta: 0 propiedades, 0 invalidaciones, 0 píxeles enviados, 10 ejecuciones del temporizador |
+| `dirty` | las animaciones solo redibujan las filas de los ojos (y 30–190) |
+| `alloc` | 0 asignaciones en 800 fotogramas de nuestro código; el heap de LVGL queda igual tras 300 refrescos |
+| `lock` | llamadas desde otro hilo toman el lock; la retención del lock fuera de la tarea LVGL se mide |
+| `screen` | `ScreenUpdates` real con barreras de alerta y coalescencia mueve la cara correctamente |
+| `metrics` | render, callback de volcado, espera de volcado y refresco total se miden por separado (con costes simulados de 300 µs, 700 µs y 2 ms se recuperan exactos) |
+| `governor` | degrada con volcados de 40 ms, reintenta, y se recupera con un panel rápido |
+| `theme` | el cambio de tema recolorea los ojos |
+
+Además, cuatro tests de contrato del código fuente: sin `lv_anim`, canvas, imágenes, `float` ni
+asignaciones; sin acceso a audio, protocolos, red ni SPI; lock antes de cada llamada al driver;
+Kconfig, CMake y variante.
+
+Mutaciones inyectadas (renderer, driver y display): repintar siempre, temporizador fijo a 20 FPS,
+render que incluye los volcados, `SetChatMessage` sin lock. Las cuatro hacen fallar la suite. Otras
+dos (quitar el atajo de «ojo sin cambios» y aplicar en cada ejecución) no fallan porque son
+equivalentes: el renderer compara cada propiedad antes de llamar a LVGL.
+
+### 8.4 Medidas de host (orientativas, no del dispositivo)
+
+Píxeles enviados por fotograma (pantalla completa: 57 600):
+
+| Situación | Media | Máximo |
+|---|---|---|
+| Reposo con parpadeos | 2 191 | 10 752 |
+| Hablando (pulso continuo) | 10 717 | 11 180 |
+| Cambio de expresión (escuchando → pensando) | 5 207 | 13 916 |
+| Entrada en error | 2 852 | 13 440 |
+| Cara quieta | 0 | 0 |
+
+A 40 MHz, 11 000 píxeles RGB565 son 176 000 bits: unos 4,4 ms de cable, teóricos. No se ha medido
+el tiempo de render por CPU del ESP32-S3: los tiempos de la prueba de host son costes simulados para
+comprobar que cada medida es lo que dice. La medida real la da `CONFIG_SPUC_EXPRESSIONS_DIAG` en el
+dispositivo (línea `SpucExpr: expr ...` cada 10 s).
+
+Memoria:
+
+| Concepto | Valor | Fuente |
+|---|---|---|
+| Objeto `ExpressionDisplay` | 1392 B (`SpiLcdDisplay`: 224 B) | `operator new` en el ELF |
+| Heap de LVGL de los 9 objetos | ≤ 2208 B (host de 64 bits; en el dispositivo, menos) | `lv_mem_monitor` |
+| RAM estática (`.data`, `.bss`, IRAM) | +0 | `esp_idf_size --diff` |
+| Flash: código / datos | +10 724 B / +928 B | `esp_idf_size --diff` |
+| Imagen | 2 645 328 B (+11 712 B); `ota_0` 4 128 768 B, quedan 1 483 440 B | tamaño del `.bin` |
+
+Las asignaciones de LVGL durante el render (sus *draw tasks*, ~1,7 por cada 1000 píxeles enviados)
+son las mismas para cualquier objeto y se liberan al final de cada refresco: el heap de LVGL es
+idéntico antes y después de 300 refrescos.
+
+### 8.5 Compilación y comparación
+
+Compiladas en este worktree, con `docs/esp32s3-voice-v1.0/build-options.json` y su
+`dependencies.lock` (ESP-IDF v6.0.3 `90f3513`), sin warnings de compilación:
+
+| Imagen | Opciones | `xiaozhi.bin` | ELF |
+|---|---|---|---|
+| OFF | las de la release | `2c6832c52511152d918f53031866f32f8391bfa533a7d6b8ab8b4c306adc5038` (2 633 616 B) | `5100273011b210898ab9e9167ef724c896027ccc89d43062b25675cde44395f1` |
+| ON (candidata) | + `CONFIG_SPUC_EXPRESSIONS=y`, `CONFIG_SPUC_EXPRESSIONS_DIAG=y` | `aa7b3d930e3b67cb2c53ddb0ed55a7bd77217382aec529023482d2464520c66d` (2 645 328 B) | `deb5dbb4e82ac20b6d0ce2caefa0a80277172c862ef120e98ad61261fc2878f5` |
+
+- El `sdkconfig` de OFF es igual al de la release; el de ON solo añade esas dos líneas.
+- **OFF frente a v1.1.0** (ELF `4f56521d…`), función a función: solo difiere
+  `SpucS3Board::SpucS3Board()`, por números de línea de `ESP_ERROR_CHECK` (el `#include` nuevo
+  desplaza 3 líneas). Audio (173 funciones), kernel (102) y red (259) idénticos.
+- **ON frente a OFF**, objeto a objeto (2348 `.obj`/`.a` del mismo worktree): difieren solo
+  `spuc_s3_board.cc.obj`, `expression_display.cc.obj`, los tres objetos nuevos de
+  `display/expression/`, `libmain.a` (por contenerlos) y los descriptores de app y bootloader.
+  Todos los objetos de audio, Opus, AFE, AEC, I²S, FreeRTOS, red y protocolos son idénticos byte a
+  byte.
+- La comparación función a función ON frente a v1.1.0 marca diferencias en funciones de audio,
+  kernel y red. Son artefactos del desensamblado: con objetos idénticos, el enlazador solo cambia
+  direcciones; `objdump` resuelve los literales al símbolo más cercano y, al moverse la alineación,
+  descodifica de forma distinta las islas de literales (cambian incluso recuentos de instrucciones de
+  funciones cuyo objeto es idéntico). La evidencia válida es la comparación de objetos.
