@@ -31,7 +31,7 @@ void Paint(esp_lcd_panel_io_handle_t io, esp_lcd_panel_handle_t panel, RowPatter
 }  // namespace
 void ShowRowDiagnostic(esp_lcd_panel_io_handle_t io, esp_lcd_panel_handle_t panel) {
     static_assert(DISPLAY_WIDTH == 240 && DISPLAY_HEIGHT == 240);
-    static_assert(DISPLAY_SPI_MODE == 3 && DISPLAY_SPI_HZ == 1000000);
+    static_assert(DISPLAY_SPI_MODE == 3);
     constexpr size_t caps = MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL;
     auto* strip = static_cast<uint16_t*>(heap_caps_malloc(240 * 8 * sizeof(uint16_t), caps));
     ESP_ERROR_CHECK(strip ? ESP_OK : ESP_ERR_NO_MEM);
