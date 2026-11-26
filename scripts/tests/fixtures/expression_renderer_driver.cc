@@ -221,7 +221,7 @@ bool SpiLcdDisplay::AddTextGlyphs(const std::vector<TestGlyph>&, uint8_t) { retu
         }                                                                              \
     } while (0)
 
-static void Metric(const char* name, double v) { std::printf("METRIC %s %.1f\n", name, v); }
+static void Metric(const char* name, double v) { std::printf("METRIC %s %.3f\n", name, v); }
 
 static DriverConfig Quiet() {  // no blink, no eye movement, no pulse: a still face is still
     DriverConfig c;
