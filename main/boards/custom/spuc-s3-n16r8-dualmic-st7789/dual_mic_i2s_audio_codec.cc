@@ -548,6 +548,23 @@ void DualMicI2sAudioCodec::LogDiagnostics() {
              (unsigned long)q.fetch_stale, (unsigned long)q.fetch_invalidated,
              (unsigned long)q.fetch_warnings);
 #endif
+#if CONFIG_SPUC_AFE_RECOVERY_EPISODE
+    // P4: cumulative episode-recovery counters (no PCM, no per-event log).
+#if CONFIG_SPUC_AFE_RECOVERY_NOTIFY
+    constexpr int kRecoveryNotify = 1;
+#else
+    constexpr int kRecoveryNotify = 0;
+#endif
+    ESP_LOGI(
+        kTag,
+        "AFE recovery: episodes=%lu rst_req=%lu rst_ok=%lu purged=%lu timeouts=%lu "
+        "recovered=%lu rec_max_us=%lu rec_avg_us=%lu purge_ms=%d bound_ms=%d notify=%d",
+        (unsigned long)q.episodes, (unsigned long)q.resets_requested,
+        (unsigned long)q.resets_served, (unsigned long)q.purged, (unsigned long)q.recovery_timeouts,
+        (unsigned long)q.recoveries, (unsigned long)q.recovery_max_us,
+        (unsigned long)(q.recoveries ? q.recovery_sum_us / q.recoveries : 0),
+        CONFIG_SPUC_AFE_RECOVERY_PURGE_MS, CONFIG_SPUC_AFE_RECOVERY_TIMEOUT_MS, kRecoveryNotify);
+#endif
 #endif
 
     ESP_LOGI(kTag,

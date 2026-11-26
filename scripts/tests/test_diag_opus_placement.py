@@ -37,6 +37,7 @@ VARIANT_2K6F = "spuc-s3-n16r8-dualmic-st7789-2k6f-opus-core1"  # 2K.6e probes + 
 VARIANT_DISPLAY = "spuc-s3-n16r8-dualmic-st7789-display-rot180-spi40"  # same options as 2K.6f (v1.0.0), new display settings
 VARIANT_EXPR = "spuc-s3-n16r8-dualmic-st7789-expressions-1"  # display-rot180-spi40 + the expressive face
 VARIANT_EXPR2 = "spuc-s3-n16r8-dualmic-st7789-expressions-2"  # expressions-1 + oval eyes
+VARIANT_EXPR2_P4 = "spuc-s3-n16r8-dualmic-st7789-expressions-2-p4"  # expressions-2 + P4 AFE recovery
 BASE = "spuc-s3-n16r8-dualmic-st7789-2k5-lvgl-content"
 FLAG = "CONFIG_SPUC_DIAG_OPUS_PLACEMENT"
 
@@ -376,7 +377,7 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(base - new, {"CONFIG_SPUC_OPUS_AFFINITY_PROBE=n"})
         self.assertFalse(any(o.startswith("CONFIG_SPUC_DIAG_2K6") for o in new))
         for name, opts in builds.items():
-            self.assertEqual(FLAG + "=y" in opts, name in (VARIANT, VARIANT_2K6F, VARIANT_DISPLAY, VARIANT_EXPR, VARIANT_EXPR2), name)
+            self.assertEqual(FLAG + "=y" in opts, name in (VARIANT, VARIANT_2K6F, VARIANT_DISPLAY, VARIANT_EXPR, VARIANT_EXPR2, VARIANT_EXPR2_P4), name)
         cmake = (ROOT / "main/CMakeLists.txt").read_text()
         self.assertEqual(cmake.count("diag_opus_placement.cc"), 1)
         i = cmake.index("diag_opus_placement.cc")

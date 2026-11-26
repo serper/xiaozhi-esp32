@@ -1369,6 +1369,47 @@ config SPUC_AFE_FETCH_CREDITS
         "Ringbuffer of AFE is empty" warning produced by every unproductive poll. Sizes,
         rates and AFE algorithms are unchanged.
 
+config SPUC_AFE_RECOVERY_EPISODE
+    bool "SPuC P4 (experimental): one AFE reset per ingress discontinuity episode"
+    depends on BOARD_TYPE_SPUC_S3_N16R8_DUALMIC_ST7789 && SPUC_ASYNC_CAPTURE && SPUC_AFE_FETCH_CREDITS
+    default n
+    help
+        Experimental, off by default (the legacy recovery is unchanged when off). When the
+        ingress detects a discontinuity it requests one AFE reset with an epoch, starts a new
+        PCM span and admits no block until audio_afe confirms a reset that covers the request.
+        Blocks given up while the episode is open (expired, purged, timed out) do not open new
+        episodes, which removes the expired -> gap -> reset -> wait -> expired cascade (P4).
+        PCM is never joined across a loss; the AFE ring/credits are reset exactly as before.
+
+config SPUC_AFE_RECOVERY_NOTIFY
+    bool "SPuC P4 (experimental): event-driven ingress wait for resets/controls"
+    depends on BOARD_TYPE_SPUC_S3_N16R8_DUALMIC_ST7789 && SPUC_ASYNC_CAPTURE && SPUC_AFE_FETCH_CREDITS
+    default n
+    help
+        Experimental, off by default. The ingress waits for audio_afe on an event bit set when a
+        reset was served or the AFE controls were applied, instead of polling with
+        vTaskDelay(1). The bit is only a wake-up hint and the wait keeps a 1-tick timeout, so a
+        lost or stale wake-up costs at most the legacy polling period.
+
+config SPUC_AFE_RECOVERY_PURGE_MS
+    int "SPuC P4: on a new episode, give up queued blocks older than (ms, 0 = off)"
+    depends on SPUC_AFE_RECOVERY_EPISODE
+    range 0 110
+    default 0
+    help
+        The new span resumes from recent audio: blocks older than this age are dropped from
+        the MMR queue when an episode opens (counted as purged, not expired).
+
+config SPUC_AFE_RECOVERY_TIMEOUT_MS
+    int "SPuC P4: bound of one ingress reset/control wait (ms, 0 = unbounded)"
+    depends on SPUC_AFE_RECOVERY_EPISODE
+    range 0 1000
+    default 0
+    help
+        When one wait for audio_afe exceeds this bound, the held block is given up (never
+        fed) and the ingress keeps draining the queue; the open episode still admits nothing
+        until the reset is confirmed. Counted as recovery timeouts.
+
 config SPUC_MAIN_LVGL_NONBLOCKING
     bool "SPuC 2K.3: main task never waits long for the LVGL lock"
     depends on BOARD_TYPE_SPUC_S3_N16R8_DUALMIC_ST7789

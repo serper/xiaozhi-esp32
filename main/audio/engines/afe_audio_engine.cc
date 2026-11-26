@@ -720,6 +720,11 @@ void AfeAudioEngine::ApplyPendingReset() {
     if (!reset_pending_.exchange(false)) {
         return;
     }
+#if CONFIG_SPUC_AFE_RECOVERY_EPISODE
+    // Read after the exchange: every request with an epoch <= target was made before this
+    // reset started (see audio/afe_reset_epoch.h); later ones set reset_pending_ again.
+    const uint32_t reset_target = reset_epochs_.Requested();
+#endif
     // Discard audio recorded before (re)activation. Holding input_buffer_mutex_
     // serializes the reset against Feed(); fetch/reset both run in this task.
 
@@ -772,6 +777,12 @@ void AfeAudioEngine::ApplyPendingReset() {
 #if CONFIG_SPUC_ASYNC_CAPTURE
     is_speaking_ = false;
 #endif
+#if CONFIG_SPUC_AFE_RECOVERY_EPISODE
+    reset_epochs_.MarkServed(reset_target);  // input staging, ring and credits are all clear
+#endif
+#if CONFIG_SPUC_AFE_RECOVERY_NOTIFY
+    xEventGroupSetBits(event_group_, kIngressWake);
+#endif
 }
 
 void AfeAudioEngine::ProcessingTask() {
@@ -812,6 +823,9 @@ void AfeAudioEngine::ProcessingTask() {
             // WakeNet/AEC toggles are not safe against a concurrent fetch,
             // so they are applied here, in the task that owns the fetch side.
             ApplyAfeControls();
+#if CONFIG_SPUC_AFE_RECOVERY_NOTIFY
+            xEventGroupSetBits(event_group_, kIngressWake);  // the ingress may wait on controls
+#endif
         }
 #if CONFIG_SPUC_AFE_FETCH_GATE
         portENTER_CRITICAL(&ingress_lock_);
@@ -1231,6 +1245,9 @@ void AfeAudioEngine::ResetInputSession() {
     output_reset_pending_ = true;
     if (ingress_task_)
         xTaskNotifyGive(ingress_task_);
+#if CONFIG_SPUC_AFE_RECOVERY_NOTIFY
+    xEventGroupSetBits(event_group_, kIngressWake);  // a held block became non-current
+#endif
 #if CONFIG_SPUC_AFE_FETCH_GATE
     if (processing_task_)
         xTaskNotifyGive(processing_task_);
@@ -1250,6 +1267,10 @@ AudioIngressDiagnostics AfeAudioEngine::GetInputDiagnostics() {
         return {};
     portENTER_CRITICAL(&ingress_lock_);
     auto result = ingress_->Snapshot();
+#if CONFIG_SPUC_AFE_RECOVERY_EPISODE
+    result.resets_requested = reset_epochs_.Requested();
+    result.resets_served = reset_epochs_.ServedEpoch();
+#endif
 #if CONFIG_SPUC_AFE_FETCH_CREDITS
     const auto& fetch = fetch_credits_.counters();
     result.fetch_feeds = fetch.feeds;
@@ -1272,6 +1293,12 @@ void AfeAudioEngine::IngressTask() {
     uint32_t previous_generation = 0;
 #if CONFIG_SPUC_DIAG_2K2
     int64_t diag_last_feed = 0;
+#endif
+#if CONFIG_SPUC_AFE_RECOVERY_EPISODE
+    // P4 E: open discontinuity episode (one reset, confirmed by epoch, then a new PCM span).
+    bool episode_open = false;
+    uint32_t episode_epoch = 0;
+    int64_t episode_start_us = 0;
 #endif
     while (!ingress_stop_.load()) {
         portENTER_CRITICAL(&ingress_lock_);
@@ -1313,8 +1340,22 @@ void AfeAudioEngine::IngressTask() {
         if (gap) {
             portENTER_CRITICAL(&ingress_lock_);
             ++ingress_->diagnostics.discontinuities;
+#if CONFIG_SPUC_AFE_RECOVERY_EPISODE
+            ++ingress_->diagnostics.episodes;
+#endif
             portEXIT_CRITICAL(&ingress_lock_);
             control_generation_.fetch_add(1);
+#if CONFIG_SPUC_AFE_RECOVERY_EPISODE
+            // One reset per episode. The request gets an epoch (before reset_pending_ is set,
+            // see audio/afe_reset_epoch.h) and no block is admitted until a reset covering it is
+            // confirmed. `previous` is cleared: blocks given up while the episode is open
+            // (expired, purged, timed out) cannot open another one, and the first admitted
+            // block starts the new span. ApplyPendingReset() clears the pre-gap staging.
+            episode_epoch = reset_epochs_.Request();
+            episode_open = true;
+            episode_start_us = esp_timer_get_time();
+            previous = {};
+#endif
             reset_pending_ = true;
 #if CONFIG_SPUC_DIAG_2K2
             diag2k2::g.reset_request.Request(diag2k2::NowUs());
@@ -1322,6 +1363,23 @@ void AfeAudioEngine::IngressTask() {
             output_reset_pending_ = true;
 #if CONFIG_SPUC_AFE_FETCH_CREDITS
             WakeProcessing();
+#endif
+#if CONFIG_SPUC_AFE_RECOVERY_EPISODE && CONFIG_SPUC_AFE_RECOVERY_PURGE_MS > 0
+            {
+                // P4 P: resume from recent audio. Queued blocks older than the purge age are
+                // given up (counted as purged), the held one too; Pop() then returns a recent
+                // block that waits for the confirmation like any other.
+                constexpr int64_t kPurgeUs = int64_t(CONFIG_SPUC_AFE_RECOVERY_PURGE_MS) * 1000;
+                const int64_t now = esp_timer_get_time();
+                const bool stale = now - block.metadata.end_us > kPurgeUs;
+                portENTER_CRITICAL(&ingress_lock_);
+                ingress_->Purge(now, kPurgeUs);
+                if (stale)
+                    ++ingress_->diagnostics.purged;
+                portEXIT_CRITICAL(&ingress_lock_);
+                if (stale)
+                    continue;
+            }
 #endif
         }
         // Fetch owns reset_buffer. Never wait from the capture task. Fetch uses
@@ -1336,8 +1394,21 @@ void AfeAudioEngine::IngressTask() {
 #if CONFIG_SPUC_DIAG_2K6
         bool diag6_waiting = false;  // only while a reset/control is pending
 #endif
+#if CONFIG_SPUC_AFE_RECOVERY_EPISODE && CONFIG_SPUC_AFE_RECOVERY_TIMEOUT_MS > 0
+        constexpr int64_t kWaitBoundUs = int64_t(CONFIG_SPUC_AFE_RECOVERY_TIMEOUT_MS) * 1000;
+        const int64_t wait_start_us = esp_timer_get_time();
+        bool wait_timed_out = false;
+#endif
         while ((reset_pending_.load() || afe_control_dirty_.load()) && !ingress_stop_.load() &&
                IngressCurrent(block.generation)) {
+#if CONFIG_SPUC_AFE_RECOVERY_EPISODE && CONFIG_SPUC_AFE_RECOVERY_TIMEOUT_MS > 0
+            // P4 T: bounded wait. The held block is given up, never fed; the episode (if any)
+            // stays open, so nothing is admitted until audio_afe confirms the reset.
+            if (esp_timer_get_time() - wait_start_us > kWaitBoundUs) {
+                wait_timed_out = true;
+                break;
+            }
+#endif
 #if CONFIG_SPUC_DIAG_2K2
             if (diag_wait_start == 0)
                 diag_wait_start = diag2k2::NowUs();
@@ -1350,7 +1421,14 @@ void AfeAudioEngine::IngressTask() {
                 diag2k6::IngressWait(true);
             }
 #endif
+#if CONFIG_SPUC_AFE_RECOVERY_NOTIFY
+            // P4 W: woken by audio_afe as soon as it served the reset / applied the controls.
+            // The bit is only a hint (cleared on exit, the predicate is re-checked); the 1-tick
+            // timeout bounds a lost wake-up to the legacy polling period.
+            xEventGroupWaitBits(event_group_, kIngressWake, pdTRUE, pdFALSE, 1);
+#else
             vTaskDelay(1);
+#endif
         }
 #if CONFIG_SPUC_DIAG_2K2
         if (diag_wait_start != 0)
@@ -1361,11 +1439,45 @@ void AfeAudioEngine::IngressTask() {
         if (diag6_waiting)
             diag2k6::IngressWait(false, diag_wait_reason);
 #endif
+#if CONFIG_SPUC_AFE_RECOVERY_EPISODE
+        // P4 E: confirmation window. reset_pending_ is already false while audio_afe is still
+        // inside reset_buffer(); an open episode waits for its epoch with the same primitive
+        // and the same bound before anything of the new span is admitted.
+        while (episode_open && !reset_epochs_.Served(episode_epoch) && !ingress_stop_.load() &&
+               IngressCurrent(block.generation)
+#if CONFIG_SPUC_AFE_RECOVERY_TIMEOUT_MS > 0
+               && !wait_timed_out
+#endif
+        ) {
+#if CONFIG_SPUC_AFE_RECOVERY_TIMEOUT_MS > 0
+            if (esp_timer_get_time() - wait_start_us > kWaitBoundUs) {
+                wait_timed_out = true;
+                break;
+            }
+#endif
+#if CONFIG_SPUC_AFE_RECOVERY_NOTIFY
+            xEventGroupWaitBits(event_group_, kIngressWake, pdTRUE, pdFALSE, 1);
+#else
+            vTaskDelay(1);
+#endif
+        }
+#endif
 #if CONFIG_SPUC_SCHED_DIAGNOSTICS
         controls_wait_span.End();
 #endif
         if (ingress_stop_.load())
             break;
+#if CONFIG_SPUC_AFE_RECOVERY_EPISODE && CONFIG_SPUC_AFE_RECOVERY_TIMEOUT_MS > 0
+        if (wait_timed_out) {
+            // Safe state: no feed. If no episode was open, the next block is a discontinuity
+            // against `previous` and opens one. Reported in the MMR diagnostics line only (no
+            // log from this task).
+            portENTER_CRITICAL(&ingress_lock_);
+            ++ingress_->diagnostics.recovery_timeouts;
+            portEXIT_CRITICAL(&ingress_lock_);
+            continue;
+        }
+#endif
         portENTER_CRITICAL(&ingress_lock_);
         bool fresh = ingress_->Fresh(block, esp_timer_get_time());
         if (!fresh) {
@@ -1385,6 +1497,23 @@ void AfeAudioEngine::IngressTask() {
             continue;
         if ((xEventGroupGetBits(event_group_) & kAfeActive) == 0)
             continue;
+#if CONFIG_SPUC_AFE_RECOVERY_EPISODE
+        if (episode_open) {
+            // Invariant kept local: the first block of the new span is admitted only after a
+            // confirmed reset (the wait above exits early only on stop/generation/timeout).
+            if (!reset_epochs_.Served(episode_epoch))
+                continue;
+            const uint32_t took =
+                uint32_t(std::min<int64_t>(esp_timer_get_time() - episode_start_us, UINT32_MAX));
+            portENTER_CRITICAL(&ingress_lock_);
+            auto& d = ingress_->diagnostics;
+            ++d.recoveries;
+            d.recovery_sum_us += took;
+            d.recovery_max_us = std::max(d.recovery_max_us, took);
+            portEXIT_CRITICAL(&ingress_lock_);
+            episode_open = false;
+        }
+#endif
         std::copy(block.pcm.begin(), block.pcm.end(), data.begin());
         FeedSynchronous(std::move(data), block.generation);
 #if CONFIG_SPUC_DIAG_2K2

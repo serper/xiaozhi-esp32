@@ -75,6 +75,21 @@ public:
         d.depth = count_;
         return d;
     }
+#if CONFIG_SPUC_AFE_RECOVERY_EPISODE && CONFIG_SPUC_AFE_RECOVERY_PURGE_MS > 0
+    // P4: drop queued blocks older than max_age_us from the head (oldest first). They are
+    // counted as `purged`, not `expired`: they were still usable, the ingress gives them up to
+    // resume a new PCM span from recent audio after a discontinuity.
+    uint32_t Purge(int64_t now, int64_t max_age_us) {
+        uint32_t n = 0;
+        while (count_ && now - blocks_[head_].metadata.end_us > max_age_us) {
+            head_ = (head_ + 1) % kCapacity;
+            --count_;
+            ++n;
+        }
+        diagnostics.purged += n;
+        return n;
+    }
+#endif
     AudioIngressDiagnostics diagnostics;
 #if CONFIG_SPUC_SCHED_DIAGNOSTICS
     AudioInputMetadata last_dropped;

@@ -24,6 +24,9 @@
 #if CONFIG_SPUC_AFE_FETCH_CREDITS
 #include "audio/afe_fetch_credits.h"
 #endif
+#if CONFIG_SPUC_AFE_RECOVERY_EPISODE
+#include "audio/afe_reset_epoch.h"
+#endif
 #endif
 
 #include "wake_words/wake_word_audio_cache.h"
@@ -82,6 +85,12 @@ private:
     static constexpr int kCreditFetchTimeoutMs = 20;
     static constexpr int kIdleWaitMs = 100;        // housekeeping when nothing is pending
     static constexpr int kPendingWorkWaitMs = 10;  // retry of a deferred reset/control
+#endif
+#if CONFIG_SPUC_AFE_RECOVERY_NOTIFY
+    // P4 W: wakes the ingress when audio_afe has served a reset or applied the AFE controls the
+    // ingress is waiting for. Only a hint: the waiter re-checks its predicate (epochs/flags), so
+    // a stale, duplicated or lost bit costs at most one tick (the wait keeps a 1-tick timeout).
+    static constexpr EventBits_t kIngressWake = 1 << 4;
 #endif
     static constexpr size_t kProcessingTaskStackSize = 4096;
 
@@ -148,6 +157,10 @@ private:
     void WakeProcessing();
 #endif
     bool IngressCurrent(uint32_t generation);
+#if CONFIG_SPUC_AFE_RECOVERY_EPISODE
+    // P4 E: epoch confirmation of the resets requested for discontinuity episodes.
+    audio_ingress::ResetEpochs reset_epochs_;
+#endif
 #endif
     void ProcessingTask();
     void UpdateActiveState();
