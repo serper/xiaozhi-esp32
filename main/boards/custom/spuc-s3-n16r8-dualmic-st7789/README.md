@@ -441,4 +441,5 @@ Diseño y resultados: `docs/esp32s3-voice-expressions-design.md`. Primera prueba
 `expr::OvalEyesRenderer` (`main/display/expression/oval_renderer.{h,cc}`) dibuja elipses reales,
 rasterizadas con enteros en dos imágenes RGB565 persistentes, sobre una escena siempre negra y con
 una paleta pensada para el fondo negro. `-expressions-1` sigue usando `expr::EyesRenderer`.
-Diseño y resultados: `docs/esp32s3-voice-expressions-2.md`. No validada en el dispositivo.
+Con esa opción, además, las barras superior e inferior y sus textos se dibujan claros (`#F5F5F5`)
+sobre negro en cualquier tema. Diseño y resultados: `docs/esp32s3-voice-expressions-2.md`.

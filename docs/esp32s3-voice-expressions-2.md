@@ -212,3 +212,95 @@ La compilación no da warnings. El `sdkconfig` de la candidata solo añade las t
    sobre negro, con texto oscuro sobre gris. No se ha probado en el panel.
 5. **Párpado inferior plano**, como en `expressions-1` (se nota en notificación y alegría).
 6. **Sin validación física.** Faltan el aspecto en el panel, la fluidez, el coste real y el audio.
+
+## 9. Primera prueba física (candidata `25a73e46…`)
+
+Instalación única sobre `expressions-1` (lectura de vuelta previa `aa7b3d93…`). Lectura de vuelta
+`25a73e46…`. Regiones protegidas idénticas antes y después. Un único arranque, capturado durante
+1800 s. El log tiene SHA-256 `92dc5a13faa63eed32e53b5f7c1c4da237854ce1e8b8f7e8b546801dbe2e495d`.
+
+El manifiesto de los 40 ficheros está en `docs/esp32s3-voice-expressions-2/install-1-SHA256SUMS`.
+Los ficheros siguen fuera de Git, en `tmp/physical/`. La captura de la conversación aún no se ha
+analizado.
+
+- **En el arranque:**
+  - ELF `230f9184e...`;
+  - SPI a 40 MHz, modo 3, giro de 180° y offset 0,80;
+  - `face ready: 3 LVGL objects`;
+  - Opus en el núcleo 1;
+  - ninguna línea `E (`, panic ni backtrace;
+  - SRAM libre 134 323 B, mínimo 33 468 B.
+- **En reposo:**
+  - Callback del temporizador con rasterizado: p90 ≈ 5–6 ms de tiempo transcurrido, unos 10 700 px
+    por fotograma con cambio.
+  - Render de LVGL ≈ 5,8–6,1 ms, sin bajar respecto a `expressions-1`.
+- **Observación del usuario.** Ojos ovalados y fondo negro correctos, todas las expresiones bien,
+  animaciones muy fluidas y audio sin afectación. **Incidencia:** las barras superior e inferior
+  conservaban un fondo gris con texto negro, difícil de leer con el brillo al 10 %.
+
+## 10. Corrección: barras y textos claros sobre negro
+
+Commit funcional `3087aa346b1a2fd8957ff2baa8b508449219c29c`.
+
+**Causa.** `LcdDisplay` pinta la barra superior (y, tras `SetTheme`, también la inferior) con el
+50 % del color de fondo del tema. En tema claro eso es blanco al 50 % sobre la escena negra, es
+decir, gris; el texto es el negro del tema.
+
+**Cambio.** Solo en `ExpressionDisplay` y solo con `CONFIG_SPUC_EXPRESSIONS_OVAL`:
+
+- `ApplyDarkChrome()` se ejecuta al final de `SetupUI()` y después de cada `SetTheme()`, cuando la
+  clase base ya ha aplicado los colores del tema.
+- Deja en negro opaco `#000000` la pantalla, el contenedor de fondo (sin imagen de fondo) y las
+  barras superior e inferior.
+- Pone el texto en `#F5F5F5` (contraste 19,6:1 medido en píxeles) en la red, el silencio, la
+  batería, el estado, la notificación, el subtítulo y el emoji clásico, que está oculto.
+- El aviso de batería baja conserva su fondo rojo y su texto blanco.
+- No cambia `LcdDisplay`, ni `expressions-1`, ni otras placas, ni los ojos, los tiempos o el
+  regulador.
+
+**Captura** (`docs/esp32s3-voice-expressions-2/chrome-before-after.png`). De izquierda a derecha:
+tema claro como en la candidata anterior, tema claro con la corrección y tema oscuro con la
+corrección.
+
+**Pruebas de host.**
+
+- La clase base simulada construye ahora las mismas barras y etiquetas que `LcdDisplay` y aplica
+  los estilos del tema igual que su `SetupUI` y su `SetTheme`.
+- **`chrome`, en las dos variantes**, con temas claro y oscuro, en reposo, escuchando y hablando,
+  con subtítulo y con notificación:
+  - En `expressions-2`, el fondo dominante de las dos barras es `0x0000` y el texto más claro es
+    `#F5F5F5`, con contraste ≥ 15:1 (medido 19,6:1).
+  - En `expressions-1`, las barras siguen el tema: blanco con texto negro, o negro con texto
+    blanco.
+- **Estabilidad.** En 120 fotogramas con la cara animándose y el tema alternando, los puntos de
+  control de las dos barras siguen negros.
+- **Sin coste repetido.** 20 cambios de tema tras el primero de cada uno no hacen ninguna
+  asignación. Con la pantalla asentada, 10 s sin cambios no envían ningún píxel.
+- **Sensibilidad.** Dos mutaciones hacen fallar la suite: no reaplicar tras `SetTheme` y dejar el
+  subtítulo con el color del tema. Quitar la opacidad completa de las barras no falla, porque con
+  todo negro debajo el 50 % de negro sigue siendo negro; es una mutación equivalente.
+- **Suite de host completa:** 426 tests, `OK (skipped=5)`.
+
+**Compilación** (mismas opciones que la candidata; `sdkconfig` idéntico; sin warnings):
+
+| Imagen | `xiaozhi.bin` | ELF |
+|---|---|---|
+| **`expressions-2` corregida (candidata)** | `69f1891eb639694cd56b2680fe65945c699f3bfb42e1131da69b0c5127e8f335` (2 646 096 B) | `6d8bcd69de5fa77126ac49323e5e86264d446e714370622dd83f82aac895242d` |
+| `expressions-2` anterior | `25a73e46…` (2 645 776 B) | `230f9184…` |
+| `expressions-1` desde este árbol | `ec73d4194c8eea93f87dc4868345fd93c9e5ca9d59af44137b62cf0c9f38d69b` | `4269955072f66b02eeb1b00fc91e5aff12d81332db0db83e60add5e79754d0cf` |
+
+El `map` de la candidata tiene SHA-256 `20d63039ffde0f58d61336d414ec79eddae4eb722d982cf9c7b8f4a21a579012`.
+
+**Alcance frente a la candidata anterior (mismo worktree).**
+
+- **Objetos:** solo difieren `expression_display.cc.obj`, `libmain.a` y los descriptores de app y
+  bootloader.
+- **Funciones:** solo difieren `ExpressionDisplay::SetupUI()` y `SetTheme()`, y se añade
+  `ApplyDarkChrome()`. Lo demás son funciones del blob Wi-Fi/PHY y del arranque que se desplazan.
+  Audio (173 funciones), kernel (102) y red (259) son idénticos.
+- **Tamaño:** +312 B de código y +320 B de imagen. RAM estática sin cambio.
+- **`expressions-1` desde este árbol:** ninguna función propia cambia; solo se desplazan las del
+  blob Wi-Fi/PHY.
+
+**Por confirmar en el panel.** La legibilidad con el brillo al 10 % en los dos temas, y que la barra
+inferior se vea bien con subtítulos largos (se desplazan en una sola línea).
