@@ -91,7 +91,7 @@ Sus hashes están en `captures-SHA256SUMS`.
 ## 5. Validación offline
 
 `scripts/tests/test_expression_renderer.py` compila dos ejecutables con LVGL real (`face`, de
-`expressions-1`, y `face_oval`, de `expressions-2`). Hay 37 tests; las cifras siguientes son de esa
+`expressions-1`, y `face_oval`, de `expressions-2`). Hay 35 tests; las cifras siguientes son de esa
 ejecución.
 
 - **Curvatura continua.** Se mide el borde con precisión subpíxel por fila, con la cobertura de los
