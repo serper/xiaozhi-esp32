@@ -304,3 +304,97 @@ El `map` de la candidata tiene SHA-256 `20d63039ffde0f58d61336d414ec79eddae4eb72
 
 **Por confirmar en el panel.** La legibilidad con el brillo al 10 % en los dos temas, y que la barra
 inferior se vea bien con subtítulos largos (se desplazan en una sola línea).
+
+## 11. Subtítulos con saltos de línea: diagnóstico y corrección
+
+Commit funcional `b963a3c9f612aa1fd9f5ff0de940c0ab3be394c5`.
+
+**Incidencia (observación del usuario).** Durante una búsqueda, una respuesta larga apareció como
+puntos blancos aparentemente aleatorios, del color del texto, repartidos en unas dos líneas.
+
+**Evidencia de los logs UART (solo lectura, 144 mensajes de las tres capturas).**
+
+- UTF-8 válido en todos, y ningún carácter sin glifo en `font_noto_sans_basic_16_4`. Los únicos no
+  ASCII son `¡¿áéíñóú`.
+- El más largo tiene 194 bytes.
+- Exactamente 4 mensajes llevan `\n\n`. Son respuestas de la herramienta de búsqueda, y los cuatro
+  son los únicos que se recortan en la reproducción.
+
+**Causa (reproducida con LVGL real y la fuente de la placa).**
+
+- El subtítulo del estilo por defecto (`LcdDisplay`, sin multilínea) es un label con
+  `LV_LABEL_LONG_SCROLL_CIRCULAR` y altura según su contenido, dentro de una barra de altura fija
+  (23 + 16 = 39 px).
+- Con `\n\n` el label pasa a tres líneas (69 px), queda centrado en y = −15 y la barra lo recorta.
+- Solo quedan visibles el 34 % inferior de la primera línea y el borde superior de la tercera.
+- Los 328 píxeles visibles coinciden uno a uno con píxeles del texto completo sin recortar: son
+  fragmentos de las letras reales.
+- Descartado como causa:
+  - **Glifos ausentes:** se dibujan como recuadros vacíos, que tienen otro aspecto.
+  - **Buffers:** el texto se copia en cada paso y el label conserva su propia copia; ASan no
+    detecta nada.
+  - **La cara:** resultados idénticos sin cara, con `expressions-1` y con `expressions-2`.
+- Es comportamiento de XiaoZhi base. En host se reproduce igual en `expressions-1`, en
+  `expressions-2` y sin cara.
+
+**Corrección (solo `ExpressionDisplay`, solo con `CONFIG_SPUC_EXPRESSIONS_OVAL`).**
+
+- `spuc::ToSingleLine` (`single_line_text.h`) entrega al label una copia en la que cada tramo de
+  `\r`, `\n` o tabuladores se convierte en un solo espacio. No añade ninguno al principio, al final
+  ni junto a un espacio ya existente.
+- El resto de bytes no cambia, así que se conservan el UTF-8 y el orden de las palabras.
+- Un texto sin saltos se devuelve tal cual, con el mismo puntero y sin copia. El texto del llamante
+  no se modifica.
+- La copia vive en `chat_line_`, protegida por el lock del display. Conserva su capacidad, así que
+  no vuelve a asignar memoria cuando ya ha alojado el texto más largo. No añade trabajo por
+  fotograma.
+- `RemoveChatMessage` normaliza igual antes de comparar, de modo que la retirada sigue coincidiendo.
+- Un texto formado solo por saltos queda vacío y la barra se oculta, igual que con `""`.
+- `Application`, `ScreenUpdates`, `LcdDisplay`, los protocolos, el audio y `expressions-1` no
+  cambian.
+- El desplazamiento horizontal de los textos largos se mantiene.
+
+**Pruebas.**
+
+- **Unitarias** (`test_chat_label.SingleLineTextTests`): `\n`, `\r\n`, `\r`, tabuladores, párrafos
+  vacíos, espacios existentes y UTF-8 con acentos, cirílico, chino y emoji. También que la entrada
+  no se modifique, que la función sea idempotente y que no asigne memoria tras calentarse.
+- **Barra real** (`chat_label`, en base, `expressions-1` y `expressions-2`):
+  - matriz de ASCII, acentos, Unicode y emoji de 100 a 2000 caracteres, con y sin saltos;
+  - `fragments`, que prueba que los puntos son píxeles de las letras;
+  - `normalized`: todos los casos quedan en una línea visible al 100 % con los mismos caracteres en
+    el mismo orden, y un texto sin saltos se dibuja con píxeles idénticos.
+- **`ExpressionDisplay`** (`subtitles`):
+  - en `expressions-2`, el label recibe la línea normalizada y la retirada con el texto original
+    coincide;
+  - en `expressions-1`, el texto llega sin cambios.
+- **Captura:** `docs/esp32s3-voice-expressions-2/subtitles-before-after.png`. De arriba abajo: la
+  incidencia a los 0 s y a los 2,5 s, la corrección a los 0 s y a los 2,5 s (desplazándose), y un
+  texto UTF-8 normalizado.
+- **Sensibilidad:** cuatro mutaciones hacen fallar la suite: sin normalizar al mostrar, retirar
+  comparando con el texto sin normalizar, conservar `\r` y meter dobles espacios.
+- **Suite de host completa:** 433 tests, `OK (skipped=5)`.
+
+**Compilación** (mismo `sdkconfig` que la candidata anterior, sin warnings):
+
+| Imagen | `xiaozhi.bin` | ELF |
+|---|---|---|
+| **`expressions-2` (candidata)** | `f3fd98717f8c659af7d8877dd4953a3f814d2aafc060e0773527e544cba0a1e1` (2 646 352 B) | `9935907cfda746e926f08585222ebfc7c8f8c04c12bf1edc9434caf3cdda306e` |
+| `expressions-1` desde este árbol | `725a9d1dbbc86c0eaa84997f58a1f65eea28e7794bc5fe79f3fc748c3e643959` | `49efaf6a35ee5779dfad12f44d5eaa18bb3aef5b7f1dc0900f7ebf7d1c9a605c` |
+
+El `map` de la candidata tiene SHA-256 `c4928b057411987f7fe87d37c1e4095794f4b821107b6909384f7b674cebf459`.
+
+**Alcance frente a `69f1891e…`.**
+
+- **Objetos:** solo difieren `expression_display.cc.obj`, `spuc_s3_board.cc.obj` (porque cambia el
+  tamaño de `ExpressionDisplay`), `libmain.a` y los descriptores.
+- **Funciones:** se añaden `ToSingleLine` y `RemoveChatMessage`. Las funciones de `ExpressionDisplay`
+  cambian por el desplazamiento de sus miembros. Audio (173 funciones), kernel (102) y red (259) son
+  idénticos.
+- **Tamaño:** +260 B de código.
+- **`expressions-1` desde este árbol:** 0 funciones distintas.
+
+**Hallazgo secundario, sin corregir.** XiaoZhi pide la duración del desplazamiento con
+`lv_anim_speed_clamped(60, 300, 60000)`, pero LVGL limita esa codificación a 10 230 ms. Un subtítulo
+muy largo se desplaza entonces demasiado rápido para leerse: 2000 caracteres van a unos 1 500 px/s.
+En los logs, el subtítulo más largo es de 194 bytes.
