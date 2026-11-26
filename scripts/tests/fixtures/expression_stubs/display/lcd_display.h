@@ -38,10 +38,12 @@ public:
     lv_display_t* Handle() { return display_; }
     lv_obj_t* top_bar() { return top_bar_; }
     lv_obj_t* bottom_bar() { return bottom_bar_; }
+    lv_obj_t* chat_label() { return chat_message_label_; }
     lv_obj_t* emoji_box() { return emoji_box_; }
     lv_obj_t* container() { return container_; }
     Theme* theme() { return current_theme_; }
     // What the base class was asked to do.
+    int base_remove_hits = 0;
     int base_status_calls = 0, base_chat_calls = 0, base_notification_calls = 0, base_emotion_calls = 0;
     std::string last_chat_role, last_chat_content;
 

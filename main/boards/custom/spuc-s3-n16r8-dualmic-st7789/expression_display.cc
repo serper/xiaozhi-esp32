@@ -13,6 +13,7 @@
 
 #include "application.h"
 #include "display/lvgl_display/lvgl_theme.h"
+#include "single_line_text.h"
 
 namespace spuc {
 
@@ -133,6 +134,21 @@ bool ExpressionDisplay::SetEmotion(const char* emotion) {
 }
 
 void ExpressionDisplay::SetChatMessage(const char* role, const char* content) {
+#if CONFIG_SPUC_EXPRESSIONS_OVAL
+    // The lock (recursive, also taken by the base class) protects chat_line_. The caller's text
+    // is not modified; only the copy handed to the label loses its line breaks.
+    DisplayLockGuard lock(this);
+    const char* shown = lock ? ToSingleLine(content, chat_line_) : content;
+    SpiLcdDisplay::SetChatMessage(role, shown);
+    if (!eyes_ready_ || role == nullptr || !lock)
+        return;
+    expr::Role who = expr::Role::kSystem;
+    if (std::strcmp(role, "user") == 0)
+        who = expr::Role::kUser;
+    else if (std::strcmp(role, "assistant") == 0)
+        who = expr::Role::kAssistant;
+    driver_.OnTranscript(who, shown != nullptr && shown[0] != '\0');
+#else
     SpiLcdDisplay::SetChatMessage(role, content);
     if (!eyes_ready_ || role == nullptr)
         return;
@@ -144,7 +160,17 @@ void ExpressionDisplay::SetChatMessage(const char* role, const char* content) {
     DisplayLockGuard lock(this);
     if (lock)
         driver_.OnTranscript(who, content != nullptr && content[0] != '\0');
+#endif
 }
+
+#if CONFIG_SPUC_EXPRESSIONS_OVAL
+// The base class clears the subtitle only if the label shows exactly `content`; the label holds
+// the normalised text, so the comparison uses the same normalisation.
+void ExpressionDisplay::RemoveChatMessage(const char* role, const char* content) {
+    DisplayLockGuard lock(this);
+    SpiLcdDisplay::RemoveChatMessage(role, lock ? ToSingleLine(content, chat_line_) : content);
+}
+#endif
 
 void ExpressionDisplay::ShowNotification(const char* notification, int duration_ms) {
     SpiLcdDisplay::ShowNotification(notification, duration_ms);

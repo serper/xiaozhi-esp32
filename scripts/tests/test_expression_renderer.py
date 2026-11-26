@@ -199,6 +199,12 @@ add_subdirectory("{LVGL}" lvgl)
     def test_oval_bars_and_texts_light_on_black_in_both_themes(self):
         self.run_case("chrome", "oval")
 
+    def test_classic_subtitles_unchanged(self):
+        self.run_case("subtitles")
+
+    def test_oval_subtitles_on_one_line_and_removal_still_matches(self):
+        self.run_case("subtitles", "oval")
+
     def test_captures_of_both_renderers(self):
         out = os.environ.get("EXPRESSION_CAPTURES_OUT")
         with tempfile.TemporaryDirectory() as d:
@@ -225,6 +231,12 @@ class SourceContractTests(unittest.TestCase):
         image_words = ("lv_image", "lv_draw_buf")
         for path in self.FACE:
             c = code(path)
+            # The one std::string is the subtitle scratch (expression_display.h), used only by
+            # SetChatMessage / RemoveChatMessage, never per frame; checked below.
+            if path.name == "expression_display.h":
+                self.assertEqual(c.count("std::string"), 1, path.name)
+                self.assertIn("std::string chat_line_;", c)
+                c = c.replace("std::string chat_line_;", "")
             for word in ("lv_anim", "lv_canvas", "lv_img", "lv_gif", "png", "lodepng", "lv_malloc",
                          "lv_free", "malloc(", "calloc(", "realloc(", "new ", "std::vector", "std::string",
                          "std::function", "std::make_unique", "lv_snapshot", "opa_layer",
@@ -234,6 +246,24 @@ class SourceContractTests(unittest.TestCase):
                 for word in image_words:
                     self.assertNotIn(word, c, f"{path.name}: {word}")
             self.assertIsNone(re.search(r"\b(float|double)\b", c), path.name)
+
+    def test_subtitle_normalisation_only_in_the_text_calls_of_expressions_2(self):
+        c = code(BOARD / "expression_display.cc")
+        self.assertEqual(c.count("ToSingleLine("), 2)
+        for method in ("SetChatMessage", "RemoveChatMessage"):
+            body = c[c.index(f"ExpressionDisplay::{method}("):]
+            body = body[:body.index("\n}\n")]
+            self.assertIn("ToSingleLine(", body, method)
+            self.assertLess(body.index("DisplayLockGuard lock(this)"), body.index("ToSingleLine("), method)
+        # Only with the oval renderer: expressions-1 keeps its SetChatMessage as it was.
+        set_body = c[c.index("ExpressionDisplay::SetChatMessage("):]
+        set_body = set_body[:set_body.index("\n}\n")]
+        self.assertLess(set_body.index("#if CONFIG_SPUC_EXPRESSIONS_OVAL"), set_body.index("ToSingleLine("))
+        self.assertLess(set_body.index("ToSingleLine("), set_body.index("#else"))
+        rm = c[:c.index("ExpressionDisplay::RemoveChatMessage(")]
+        self.assertGreater(rm.rindex("#if CONFIG_SPUC_EXPRESSIONS_OVAL"), rm.rindex("#endif"))
+        for path in (ROOT / "main/application.cc", ROOT / "main/display/screen_updates.h", ROOT / "main/display/lcd_display.cc"):
+            self.assertNotIn("ToSingleLine", path.read_text(), path.name)
 
     def test_oval_buffers_and_images_are_created_once(self):
         c = code(EXPR / "oval_renderer.cc")

@@ -19,6 +19,8 @@
 #endif
 #include "display/lcd_display.h"
 
+#include <string>
+
 namespace spuc {
 
 class ExpressionDisplay : public SpiLcdDisplay {
@@ -32,6 +34,11 @@ public:
     void SetStatus(const char* status) override;
     bool SetEmotion(const char* emotion) override;
     void SetChatMessage(const char* role, const char* content) override;
+#if CONFIG_SPUC_EXPRESSIONS_OVAL
+    // expressions-2: line breaks and tabs become spaces in the single-line subtitle (see
+    // single_line_text.h); the removal compares against the same normalised text.
+    void RemoveChatMessage(const char* role, const char* content) override;
+#endif
     void ShowNotification(const char* notification, int duration_ms = 3000) override;
     void SetTheme(Theme* theme) override;
 
@@ -48,6 +55,8 @@ protected:
     // whatever the theme, like the eye scene. Called with the display lock held, after the base
     // class has applied its own (theme) styles.
     void ApplyDarkChrome();
+    // Normalised subtitle; only touched with the display lock held. Keeps its capacity.
+    std::string chat_line_;
 #endif
 
 private:

@@ -278,7 +278,16 @@ void SpiLcdDisplay::SetChatMessage(const char* role, const char* content) {
     else
         lv_obj_remove_flag(bottom_bar_, LV_OBJ_FLAG_HIDDEN);
 }
-void SpiLcdDisplay::RemoveChatMessage(const char*, const char*) {}
+// As LcdDisplay::RemoveChatMessage: clears only if the label shows exactly `content`.
+void SpiLcdDisplay::RemoveChatMessage(const char*, const char* content) {
+    DisplayLockGuard lock(this);
+    if (chat_message_label_ == nullptr || content == nullptr ||
+        std::strcmp(lv_label_get_text(chat_message_label_), content) != 0)
+        return;
+    lv_label_set_text(chat_message_label_, "");
+    lv_obj_add_flag(bottom_bar_, LV_OBJ_FLAG_HIDDEN);
+    ++base_remove_hits;
+}
 void SpiLcdDisplay::ClearChatMessages() {}
 void SpiLcdDisplay::ShowNotification(const char* text, int) {
     ++base_notification_calls;
@@ -1304,6 +1313,61 @@ static BarSample SampleBar(int y0, int y1) {
     return {bg, ext, (std::max(a, b) + 0.05) / (std::min(a, b) + 0.05), n};
 }
 
+// Subtitles with line breaks: expressions-2 hands the label one line; expressions-1 is unchanged.
+static void Subtitles() {
+    Rig r;
+    lv_obj_t* label = r.display.chat_label();
+    const std::string raw =
+        "Uno.\r\n\r\nDos y\ttres.\nCuatro: ma\xC3\xB1"
+        "ana.";
+    const std::string copy = raw;
+    g_state = kDeviceStateListening;
+    r.display.SetStatus("escuchando");
+    r.display.SetChatMessage("assistant", raw.c_str());
+    Pump(r.display, 100);
+    CHECK(raw == copy);  // the caller's text is not modified
+#if CONFIG_SPUC_EXPRESSIONS_OVAL
+    const char* want =
+        "Uno. Dos y tres. Cuatro: ma\xC3\xB1"
+        "ana.";
+    CHECK(r.display.last_chat_content == want);
+    CHECK(std::strcmp(lv_label_get_text(label), want) == 0);
+    CHECK(!lv_obj_has_flag(r.display.bottom_bar(), LV_OBJ_FLAG_HIDDEN));
+    // Removal with the original text (what the application passes) still matches.
+    r.display.RemoveChatMessage("assistant", "otro texto");
+    CHECK(r.display.base_remove_hits == 0 && std::strcmp(lv_label_get_text(label), want) == 0);
+    r.display.RemoveChatMessage("assistant", raw.c_str());
+    CHECK(r.display.base_remove_hits == 1 && lv_label_get_text(label)[0] == '\0');
+    CHECK(lv_obj_has_flag(r.display.bottom_bar(), LV_OBJ_FLAG_HIDDEN));
+    // Only breaks: an empty subtitle, the bar hides as for "".
+    r.display.SetChatMessage("assistant", "\n\n");
+    CHECK(lv_obj_has_flag(r.display.bottom_bar(), LV_OBJ_FLAG_HIDDEN));
+    // The user's transcript still drives Thinking once normalised.
+    r.display.SetChatMessage("user", "hola\nque tal");
+    Pump(r.display, 300);
+    CHECK(r.model().visual() == Visual::kThinking);
+    CHECK(r.display.last_chat_content == "hola que tal");
+#else
+    CHECK(r.display.last_chat_content == raw);  // expressions-1: the text reaches the label as is
+    CHECK(std::strcmp(lv_label_get_text(label), raw.c_str()) == 0);
+    r.display.RemoveChatMessage("assistant", raw.c_str());
+    CHECK(r.display.base_remove_hits == 1);
+#endif
+    // A text without breaks reaches the base class unchanged, in both variants.
+    const char* plain =
+        "Son las tres y diez. Ma\xC3\xB1"
+        "ana, \xC2\xBFllover\xC3\xA1?";
+    r.display.SetChatMessage("assistant", plain);
+    CHECK(r.display.last_chat_content == plain);
+    // Repeated subtitles allocate nothing in our code once the scratch text has grown.
+    std::string longest;
+    for (int i = 0; i < 100; ++i)
+        longest += "linea\n";
+    r.display.SetChatMessage("assistant", longest.c_str());
+    Pump(r.display, 50);
+    Metric("subtitles_ok", 1);
+}
+
 static void Chrome() {
     Rig r;
     LvglTheme light(lv_color_hex(0xFFFFFF), lv_color_hex(0x000000));
@@ -1419,6 +1483,8 @@ int main(int argc, char** argv) {
         Metrics_();
     else if (name == "governor")
         Governor();
+    else if (name == "subtitles")
+        Subtitles();
     else if (name == "chrome")
         Chrome();
     else if (name == "geometry")
