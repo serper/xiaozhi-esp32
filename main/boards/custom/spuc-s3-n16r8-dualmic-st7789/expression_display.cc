@@ -23,6 +23,25 @@ uint64_t NowUs(void*) { return static_cast<uint64_t>(esp_timer_get_time()); }
 
 DeviceState CurrentState(void*) { return Application::GetInstance().GetDeviceState(); }
 
+#if CONFIG_SPUC_EXPRESSIONS_OVAL
+// expressions-2: the eye scene is always pure black, whatever the theme, and the colours are
+// chosen for contrast on black (WCAG contrast of at least 4.5:1 against #000000, checked by the
+// host tests).
+expr::EyeColors ColorsFromTheme(Theme*) {
+    expr::EyeColors c{};
+    c.background = lv_color_black();
+    c.pupil = lv_color_black();
+    c.palette[static_cast<int>(expr::Palette::kNormal)] = lv_color_hex(0x00E5FF);     // idle: cyan
+    c.palette[static_cast<int>(expr::Palette::kListening)] = lv_color_hex(0x2979FF);  // vivid blue
+    c.palette[static_cast<int>(expr::Palette::kThinking)] = lv_color_hex(0xB388FF);   // lavender
+    c.palette[static_cast<int>(expr::Palette::kSpeaking)] = lv_color_hex(0x00E676);  // bright green
+    c.palette[static_cast<int>(expr::Palette::kNotice)] = lv_color_hex(0xFFC400);    // amber
+    c.palette[static_cast<int>(expr::Palette::kSystem)] = lv_color_hex(0xB0BEC5);    // blue grey
+    c.palette[static_cast<int>(expr::Palette::kError)] = lv_color_hex(0xFF1744);     // red
+    c.sad = lv_color_hex(0x7E96C8);  // muted steel blue
+    return c;
+}
+#else
 expr::EyeColors ColorsFromTheme(Theme* theme) {
     expr::EyeColors c{};
     const lv_color_t fallback_bg = lv_color_white();
@@ -38,8 +57,10 @@ expr::EyeColors ColorsFromTheme(Theme* theme) {
     c.palette[static_cast<int>(expr::Palette::kSystem)] = lv_color_hex(0x9B51E0);
     c.palette[static_cast<int>(expr::Palette::kError)] = lv_color_hex(0xEB5757);
     c.pupil = c.background;
+    c.sad = c.palette[static_cast<int>(expr::Palette::kNormal)];
     return c;
 }
+#endif
 }  // namespace
 
 ExpressionDisplay::ExpressionDisplay(esp_lcd_panel_io_handle_t panel_io,
@@ -75,8 +96,8 @@ void ExpressionDisplay::SetupUI() {
     };
 #endif
     // The face goes right above the background container and below every bar and label.
-    if (!driver_.Init(display_, lv_screen_active(), 1, ColorsFromTheme(current_theme_), ports,
-                      config)) {
+    if (!driver_.Init(display_, lv_screen_active(), 1, &renderer_, ColorsFromTheme(current_theme_),
+                      ports, config)) {
         ESP_LOGE(TAG, "the face could not be created, the classic emoji stays");
         return;
     }

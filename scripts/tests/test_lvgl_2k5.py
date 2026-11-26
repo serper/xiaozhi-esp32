@@ -234,7 +234,7 @@ class Lvgl2k5ContractTests(unittest.TestCase):
         self.assertEqual(set(builds[BASE]) - set(builds[VARIANT]), set())
         for name, opts in builds.items():
             self.assertEqual("CONFIG_SPUC_MAIN_LVGL_UI_CONTENT=y" in opts,
-                             name in (VARIANT, "spuc-s3-n16r8-dualmic-st7789-2k6d-diag", "spuc-s3-n16r8-dualmic-st7789-2k6d-sched-diag", "spuc-s3-n16r8-dualmic-st7789-2k6e-opus-obs", "spuc-s3-n16r8-dualmic-st7789-2k6f-opus-core1", "spuc-s3-n16r8-dualmic-st7789-display-rot180-spi40", "spuc-s3-n16r8-dualmic-st7789-expressions-1"), name)
+                             name in (VARIANT, "spuc-s3-n16r8-dualmic-st7789-2k6d-diag", "spuc-s3-n16r8-dualmic-st7789-2k6d-sched-diag", "spuc-s3-n16r8-dualmic-st7789-2k6e-opus-obs", "spuc-s3-n16r8-dualmic-st7789-2k6f-opus-core1", "spuc-s3-n16r8-dualmic-st7789-display-rot180-spi40", "spuc-s3-n16r8-dualmic-st7789-expressions-1", "spuc-s3-n16r8-dualmic-st7789-expressions-2"), name)
 
     def test_no_priority_affinity_spi_or_audio_parameter_change(self):
         for path in (APP, ROOT / "main/application.h", MODEL):

@@ -1,10 +1,10 @@
 #pragma once
 // ExpressionDriver: the glue between the ExpressionModel and the EyesRenderer.
 //
-// It owns one model, one renderer and one lv_timer, and listens to the events of an
-// lv_display_t to measure what drawing the face costs. It knows nothing about the board, the
-// application or the audio: the clock and the device state arrive through `Ports`, so the same
-// code runs on the device and in the host tests with real LVGL.
+// It owns one model and one lv_timer, drives one renderer (owned by the caller), and listens to the
+// events of an lv_display_t to measure what drawing the face costs. It knows nothing about the
+// board, the application or the audio: the clock and the device state arrive through `Ports`, so
+// the same code runs on the device and in the host tests with real LVGL.
 //
 // Context contract: every method must be called with the display lock held (the LVGL task, or a
 // holder of the display lock). The timer callback and the LVGL events already run in the LVGL
@@ -15,7 +15,7 @@
 #include <cstdint>
 
 #include "display/expression/expression_model.h"
-#include "display/expression/eyes_renderer.h"
+#include "display/expression/face_renderer.h"
 
 namespace expr {
 
@@ -77,8 +77,9 @@ class ExpressionDriver {
 public:
     // Creates the nine objects and the timer, once. `z_index` is the position of the eyes among
     // the children of `parent` (they must be behind the status and subtitle bars).
-    bool Init(lv_display_t* display, lv_obj_t* parent, int32_t z_index, const EyeColors& colors,
-              const Ports& ports, const DriverConfig& config = DriverConfig());
+    bool Init(lv_display_t* display, lv_obj_t* parent, int32_t z_index, FaceRenderer* renderer,
+              const EyeColors& colors, const Ports& ports,
+              const DriverConfig& config = DriverConfig());
     void Deinit();  // host tests only
     bool ready() const { return timer_ != nullptr; }
 
@@ -91,7 +92,7 @@ public:
     void Wake();
 
     ExpressionModel& model() { return model_; }
-    EyesRenderer& renderer() { return renderer_; }
+    FaceRenderer& renderer() { return *renderer_; }
     const Metrics& metrics() const { return metrics_; }
     Metrics& mutable_metrics() { return metrics_; }
     bool degraded() const { return degraded_; }
@@ -110,7 +111,7 @@ private:
     void OnRefreshDone(uint32_t refresh_us);
 
     ExpressionModel model_;
-    EyesRenderer renderer_;
+    FaceRenderer* renderer_ = nullptr;
     Ports ports_;
     DriverConfig cfg_;
     lv_display_t* display_ = nullptr;
@@ -130,6 +131,7 @@ private:
     bool degraded_ = false;
     uint32_t degraded_at_ms_ = 0;
     uint32_t degrade_events_ = 0, recover_events_ = 0;
+    uint32_t rast_reported_ = 0;  // pixels_rastered at the last report
 };
 
 }  // namespace expr

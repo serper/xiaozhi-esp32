@@ -21,14 +21,9 @@
 #include <cstdint>
 
 #include "display/expression/expression_model.h"
+#include "display/expression/face_renderer.h"
 
 namespace expr {
-
-struct EyeColors {
-    lv_color_t background;
-    lv_color_t pupil;
-    lv_color_t palette[7];  // indexed by Palette
-};
 
 // What one eye looks like in pixels. A pure function of EyeParams, so it can be tested and
 // compared without LVGL.
@@ -48,29 +43,26 @@ struct EyeLayout {
 
 EyeLayout ComputeEyeLayout(const EyeParams& p, bool left_eye);
 
-struct RendererStats {
-    uint32_t applies = 0;         // Apply() calls
-    uint32_t props_set = 0;       // LVGL setter calls made
-    uint32_t groups_skipped = 0;  // property groups left alone because nothing changed
-};
-
-class EyesRenderer {
+class EyesRenderer : public FaceRenderer {
 public:
     static constexpr int kObjectCount = 9;
 
     // Creates the container at `index` among the children of `parent`. Returns false if LVGL
     // could not allocate an object; nothing is left half-built in that case.
-    bool Create(lv_obj_t* parent, int32_t index, const EyeColors& colors);
-    bool created() const { return container_ != nullptr; }
+    bool Create(lv_obj_t* parent, int32_t index, const EyeColors& colors) override;
+    bool created() const override { return container_ != nullptr; }
 
     void Apply(const EyeParams& params);
-    void SetVisible(bool visible);
-    bool visible() const;
-    void SetColors(const EyeColors& colors);
+    void Apply(const EyeParams& params, Mood) override {
+        Apply(params);
+    }  // colours follow the palette only
+    void SetVisible(bool visible) override;
+    bool visible() const override;
+    void SetColors(const EyeColors& colors) override;
 
-    lv_obj_t* container() const { return container_; }
-    const RendererStats& stats() const { return stats_; }
-    uint32_t object_count() const { return created() ? kObjectCount : 0; }
+    lv_obj_t* container() const override { return container_; }
+    const RendererStats& stats() const override { return stats_; }
+    uint32_t object_count() const override { return created() ? kObjectCount : 0; }
 
 private:
     struct Eye {

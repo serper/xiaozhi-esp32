@@ -1013,6 +1013,9 @@ if(CONFIG_SPUC_EXPRESSIONS)
         "display/expression/expression_driver.cc"
     )
 endif()
+if(CONFIG_SPUC_EXPRESSIONS_OVAL)
+    list(APPEND SOURCES "display/expression/oval_renderer.cc")
+endif()
 
 # Select one audio engine for each chip family
 if(CONFIG_IDF_TARGET_ESP32S3 OR CONFIG_IDF_TARGET_ESP32P4 OR CONFIG_IDF_TARGET_ESP32S31)

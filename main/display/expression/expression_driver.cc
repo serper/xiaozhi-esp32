@@ -38,15 +38,16 @@ uint32_t Histogram::Percentile(uint32_t pct) const {
 uint32_t ExpressionDriver::NowMs() const { return static_cast<uint32_t>(NowUs() / 1000); }
 
 bool ExpressionDriver::Init(lv_display_t* display, lv_obj_t* parent, int32_t z_index,
-                            const EyeColors& colors, const Ports& ports,
+                            FaceRenderer* renderer, const EyeColors& colors, const Ports& ports,
                             const DriverConfig& config) {
-    if (timer_ != nullptr || display == nullptr || parent == nullptr || ports.now_us == nullptr ||
-        ports.device_state == nullptr)
+    if (timer_ != nullptr || display == nullptr || parent == nullptr || renderer == nullptr ||
+        ports.now_us == nullptr || ports.device_state == nullptr)
         return false;
     ports_ = ports;
     cfg_ = config;
     model_ = ExpressionModel(cfg_.model, cfg_.seed);
-    if (!renderer_.Create(parent, z_index, colors))
+    renderer_ = renderer;
+    if (!renderer_->Create(parent, z_index, colors))
         return false;
     display_ = display;
     timer_ = lv_timer_create(TimerCb, 1, this);  // runs at once, then sets its own period
@@ -86,7 +87,10 @@ void ExpressionDriver::OnNotification(uint32_t duration_ms) {
     Wake();
 }
 
-void ExpressionDriver::SetColors(const EyeColors& colors) { renderer_.SetColors(colors); }
+void ExpressionDriver::SetColors(const EyeColors& colors) {
+    if (renderer_ != nullptr)
+        renderer_->SetColors(colors);
+}
 
 void ExpressionDriver::Wake() {
     if (timer_ != nullptr)
@@ -116,9 +120,9 @@ void ExpressionDriver::Run() {
     model_.OnDeviceState(ports_.device_state(ports_.ctx), now);
     const StepResult r = model_.Step(now);
     if (r.layer_changed)
-        renderer_.SetVisible(model_.layer() == Layer::kEyes);
+        renderer_->SetVisible(model_.layer() == Layer::kEyes);
     if ((r.eyes_changed || r.layer_changed) && model_.layer() == Layer::kEyes)
-        renderer_.Apply(model_.params());
+        renderer_->Apply(model_.params(), model_.mood(now));
 
     // While something moves the timer runs at the frame rate; while the face is still it only
     // wakes for the next scheduled change, and at most poll_ms apart so a device state that
@@ -235,7 +239,7 @@ void ExpressionDriver::EventCb(lv_event_t* e) {
 
 void ExpressionDriver::ReportCb(lv_timer_t* timer) {
     auto* self = static_cast<ExpressionDriver*>(lv_timer_get_user_data(timer));
-    char line[320];
+    char line[384];
     self->FormatReport(line, sizeof(line));
     if (self->ports_.log != nullptr)
         self->ports_.log(self->ports_.ctx, line);
@@ -250,7 +254,7 @@ size_t ExpressionDriver::FormatReport(char* out, size_t size) {
         out, size,
         "expr %s%s runs=%lu chg=%lu | cb %lu/%lu/%lu | render %lu/%lu/%lu | refr %lu/%lu/%lu "
         "n=%lu/%lu | fcb %lu/%lu/%lu | fwait %lu/%lu/%lu | lock %lu/%lu/%lu | flush=%lu kpx=%lu "
-        "inv=%lu/%lukpx | props=%lu skip=%lu | gov=%u/%u",
+        "inv=%lu/%lukpx | props=%lu skip=%lu | gov=%u/%u | rast=%lu",
         ExpressionModel::VisualName(model_.visual()), degraded_ ? "(slow)" : "",
         static_cast<unsigned long>(m.timer_runs), static_cast<unsigned long>(m.timer_changes),
         static_cast<unsigned long>(m.timer_cb_us.Percentile(50)),
@@ -274,9 +278,11 @@ size_t ExpressionDriver::FormatReport(char* out, size_t size) {
         static_cast<unsigned long>(m.lock_hold_us.max), static_cast<unsigned long>(m.flushes),
         static_cast<unsigned long>(m.flush_pixels / 1000), static_cast<unsigned long>(m.inv_events),
         static_cast<unsigned long>(m.inv_pixels / 1000),
-        static_cast<unsigned long>(renderer_.stats().props_set),
-        static_cast<unsigned long>(renderer_.stats().groups_skipped),
-        static_cast<unsigned>(degrade_events_), static_cast<unsigned>(recover_events_));
+        static_cast<unsigned long>(renderer_->stats().props_set),
+        static_cast<unsigned long>(renderer_->stats().groups_skipped),
+        static_cast<unsigned>(degrade_events_), static_cast<unsigned>(recover_events_),
+        static_cast<unsigned long>(renderer_->stats().pixels_rastered - rast_reported_));
+    rast_reported_ = renderer_->stats().pixels_rastered;
     metrics_ = Metrics();  // the next report covers the window after this one
     return n < 0 ? 0 : static_cast<size_t>(n);
 }

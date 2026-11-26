@@ -1431,6 +1431,17 @@ config SPUC_EXPRESSIONS
         Application, ScreenUpdates, audio, protocols, network, priorities, affinities and
         SPI parameters are not touched. Off by default.
 
+config SPUC_EXPRESSIONS_OVAL
+    bool "SPuC expressive eyes: true ovals on a black scene (expressions-2)"
+    depends on SPUC_EXPRESSIONS
+    default n
+    help
+        Draws each eye as a true ellipse (no straight sides) rasterised with integer
+        arithmetic into a persistent RGB565 image, on a scene that is always pure black,
+        with colours chosen for contrast on black. Without it the expressions-1 renderer
+        (nine LVGL objects, rounded rectangles, theme colours) is used. Same model, timings,
+        driver and governor either way.
+
 config SPUC_EXPRESSIONS_DIAG
     bool "SPuC expressive eyes: measure what drawing the face costs"
     depends on SPUC_EXPRESSIONS

@@ -394,7 +394,7 @@ class LvglContractTests(unittest.TestCase):
         for name, opts in builds.items():
             self.assertEqual("CONFIG_SPUC_MAIN_LVGL_NONBLOCKING=y" in opts,
                              name in (VARIANT, VARIANT_2K4,
-                                      "spuc-s3-n16r8-dualmic-st7789-2k5-lvgl-content", "spuc-s3-n16r8-dualmic-st7789-2k6d-diag", "spuc-s3-n16r8-dualmic-st7789-2k6d-sched-diag", "spuc-s3-n16r8-dualmic-st7789-2k6e-opus-obs", "spuc-s3-n16r8-dualmic-st7789-2k6f-opus-core1", "spuc-s3-n16r8-dualmic-st7789-display-rot180-spi40", "spuc-s3-n16r8-dualmic-st7789-expressions-1"), name)
+                                      "spuc-s3-n16r8-dualmic-st7789-2k5-lvgl-content", "spuc-s3-n16r8-dualmic-st7789-2k6d-diag", "spuc-s3-n16r8-dualmic-st7789-2k6d-sched-diag", "spuc-s3-n16r8-dualmic-st7789-2k6e-opus-obs", "spuc-s3-n16r8-dualmic-st7789-2k6f-opus-core1", "spuc-s3-n16r8-dualmic-st7789-display-rot180-spi40", "spuc-s3-n16r8-dualmic-st7789-expressions-1", "spuc-s3-n16r8-dualmic-st7789-expressions-2"), name)
 
 
 if __name__ == "__main__":

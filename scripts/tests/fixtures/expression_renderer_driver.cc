@@ -3,10 +3,13 @@
 // every flushed area. Built and run by scripts/tests/test_expression_renderer.py, one scenario per
 // run. Prints measurements as "METRIC name value" lines.
 #include <lvgl.h>
+#include <src/misc/cache/instance/lv_image_cache.h>
 
 #include <execinfo.h>
 #include <atomic>
 #include <cassert>
+#include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -25,6 +28,15 @@
 #include "display/screen_updates.h"
 
 using namespace expr;
+
+#if CONFIG_SPUC_EXPRESSIONS_OVAL
+#include "display/expression/oval_renderer.h"
+using FaceType = OvalEyesRenderer;
+static constexpr uint32_t kFaceObjects = 3;
+#else
+using FaceType = EyesRenderer;
+static constexpr uint32_t kFaceObjects = 9;
+#endif
 
 // ------------------------------------------------------------------ fake platform
 static int64_t g_now_us = 10'000'000;
@@ -145,6 +157,7 @@ SpiLcdDisplay::SpiLcdDisplay(void*, void*, int w, int h, int, int, bool, bool, b
     lv_display_set_buffers(display_, g_buf, nullptr, sizeof(g_buf), LV_DISPLAY_RENDER_MODE_PARTIAL);
     lv_display_set_flush_cb(display_, FlushCb);
     lv_display_set_flush_wait_cb(display_, FlushWaitCb);
+    lv_image_cache_resize(2 * 1024 * 1024, true);  // as SpiLcdDisplay does with 8 MB of PSRAM
     lv_timer_pause(lv_display_get_refr_timer(display_));  // the test refreshes explicitly
     current_theme_ = &g_theme;
 }
@@ -275,7 +288,7 @@ struct Rig {
         g_flush.async = false;
     }
     ExpressionModel& model() { return display.driver().model(); }
-    EyesRenderer& renderer() { return display.driver().renderer(); }
+    FaceRenderer& renderer() { return display.driver().renderer(); }
 };
 
 // ------------------------------------------------------------------ scenarios
@@ -287,8 +300,8 @@ static size_t HeapUsed() {
 
 static void Create() {
     Rig r;
-    CHECK(r.renderer().object_count() == 9);
-    CHECK(ScreenObjects() == 5 + 9);  // the five of the base class and nine for the face
+    CHECK(r.renderer().object_count() == kFaceObjects);
+    CHECK(ScreenObjects() == 5 + kFaceObjects);  // the five of the base class and the face
     lv_obj_t* screen = lv_screen_active();
     CHECK(lv_obj_get_index(r.renderer().container()) == 1);
     CHECK(lv_obj_get_index(r.display.top_bar()) > 1);
@@ -306,8 +319,8 @@ static void Create() {
             r.display.ShowNotification("aviso", 2000);
         Pump(r.display, 100);
     }
-    CHECK(ScreenObjects() == 5 + 9);
-    CHECK(r.renderer().object_count() == 9);
+    CHECK(ScreenObjects() == 5 + kFaceObjects);
+    CHECK(r.renderer().object_count() == kFaceObjects);
     // Created once: a second Init is refused and builds nothing.
     EyeColors colours{};
     Ports ports;
@@ -315,10 +328,12 @@ static void Create() {
     ports.device_state = [](void*) { return kDeviceStateIdle; };
     bool again = true;
     Locked([&] {
-        again = r.display.driver().Init(r.display.Handle(), lv_screen_active(), 1, colours, ports);
+        FaceType other;
+        again = r.display.driver().Init(r.display.Handle(), lv_screen_active(), 1, &other, colours,
+                                        ports);
     });
     CHECK(!again);
-    CHECK(ScreenObjects() == 5 + 9);
+    CHECK(ScreenObjects() == 5 + kFaceObjects);
     // A status line (written on every state change) wakes the face at once.
     Pump(r.display, 2000);
     g_state = kDeviceStateListening;
@@ -344,15 +359,25 @@ static void Create() {
     // the size of the device's, so this is an upper bound).
     Locked([&] {
         lv_obj_t* parent = lv_obj_create(lv_screen_active());
-        const size_t h0 = HeapUsed();
-        EyesRenderer extra;
-        CHECK(extra.Create(parent, 0, EyeColors{}));
-        ExpressionModel m;
-        m.Step(0);
-        extra.Apply(m.params());
-        const size_t h1 = HeapUsed();
-        Metric("lvgl_heap_face_objects_host", h1 - h0);
-        CHECK(h1 - h0 < 8192);
+        {
+            const size_t h0 = HeapUsed();
+            FaceType extra;
+            CHECK(extra.Create(parent, 0, EyeColors{}));
+            ExpressionModel m;
+            m.Step(0);
+            extra.Apply(m.params(), Mood::kNeutral);
+            const size_t h1 = HeapUsed();
+            Metric("lvgl_heap_face_objects_host", h1 - h0);
+#if CONFIG_SPUC_EXPRESSIONS_OVAL
+            // Three objects plus the two persistent eye buffers (max eye size, RGB565).
+            const size_t buffers =
+                2u * OvalEyesRenderer::kMaxEyeW * OvalEyesRenderer::kMaxEyeH * 2u;
+            Metric("lvgl_heap_face_buffers", buffers);
+            CHECK(h1 - h0 >= buffers && h1 - h0 < buffers + 8192);
+#else
+            CHECK(h1 - h0 < 8192);
+#endif
+        }
         lv_obj_delete(parent);
     });
     Metric("sizeof_ExpressionDriver_host", sizeof(ExpressionDriver));
@@ -792,6 +817,330 @@ static void ThemeColours() {
     CHECK(Px(64, 70) == kWhite);   // and the eyes the new text colour
 }
 
+// ------------------------------------------------------------------ geometry, captures, cost
+// Both builds (expressions-1 and expressions-2) run these, so their numbers can be compared.
+
+static int G6(uint16_t px) { return (px >> 5) & 0x3F; }
+
+// Sub-pixel position of the left and right edge of the left eye in framebuffer row y, from the
+// coverage of the edge pixels (area preserving: edge = first full pixel - sum of partial coverage).
+static bool RowEdges(int y, int body_x, int body_w, int bg_g, int full_g, double* left,
+                     double* right) {
+    // Coverage of a pixel from its green channel, between the background and the eye colour.
+    auto cov = [&](int x) {
+        const double c = double(G6(Px(x, y)) - bg_g) / (full_g - bg_g);
+        return c < 0 ? 0.0 : (c > 1 ? 1.0 : c);
+    };
+    const int x0 = body_x - 2, x1 = body_x + body_w + 2, mid = body_x + body_w / 2;
+    int first_full = -1;
+    double partial = 0;
+    for (int x = x0; x < mid; ++x) {
+        const double c = cov(x);
+        if (c >= 0.999) {
+            first_full = x;
+            break;
+        }
+        partial += c;
+    }
+    int last_full = -1;
+    double partial_r = 0;
+    for (int x = x1; x > mid; --x) {
+        const double c = cov(x);
+        if (c >= 0.999) {
+            last_full = x;
+            break;
+        }
+        partial_r += c;
+    }
+    if (first_full < 0 || last_full < 0)
+        return false;
+    *left = first_full - partial;
+    *right = last_full + 1 + partial_r;
+    return true;
+}
+
+static void Geometry() {
+    Rig r;  // idle, no blink, no eye movement
+    const EyeLayout l = ComputeEyeLayout(r.model().params(), true);
+    const int full_g = G6(Px(l.body_x + l.body_w / 2, l.body_y + 4));
+    const int bg_g = G6(Px(4, l.body_y + l.body_h / 2));
+    CHECK(std::abs(full_g - bg_g) > 20);
+    const double cx = l.body_x + l.body_w / 2.0, cy = l.body_y + l.body_h / 2.0;
+    const double a = l.body_w / 2.0, b = l.body_h / 2.0;
+    double max_dev = 0, prev = 0;
+    int run = 0, longest = 0, rows = 0;
+    bool have_prev = false;
+    for (int y = l.body_y; y < l.body_y + l.body_h; ++y) {
+        const double dyc = y + 0.5 - cy;
+        if (std::fabs(dyc) > 0.8 * b)
+            continue;
+        double left = 0, right = 0;
+        CHECK(RowEdges(y, l.body_x, l.body_w, bg_g, full_g, &left, &right));
+        double ideal = 0;  // the same 4 sub-rows as the rasteriser
+        for (int k = 0; k < 4; ++k) {
+            const double dy = y + (2 * k + 1) / 8.0 - cy;
+            ideal += cx - a * std::sqrt(1 - (dy / b) * (dy / b));
+        }
+        ideal /= 4;
+        const double dev = std::fabs(left - ideal);
+        if (dev > max_dev)
+            max_dev = dev;
+        // Symmetry: the right edge mirrors the left one.
+        CHECK(std::fabs((right - cx) - (cx - left)) < 0.2);
+        if (have_prev && std::fabs(left - prev) < 0.02) {
+            ++run;
+            if (run > longest)
+                longest = run;
+        } else {
+            run = 0;
+        }
+        prev = left;
+        have_prev = true;
+        ++rows;
+    }
+    Metric("geometry_rows", rows);
+    Metric("geometry_max_dev_from_ellipse_px", max_dev);
+    Metric("geometry_longest_straight_run_rows", longest + 1);
+#if CONFIG_SPUC_EXPRESSIONS_OVAL
+    CHECK(max_dev < 0.15);    // the side follows the ellipse within a fraction of a pixel
+    CHECK(longest + 1 <= 6);  // no straight segment: only the few rows at the widest point
+#else
+    CHECK(max_dev > 1.0);      // expressions-1: rounded rectangle, not an ellipse
+    CHECK(longest + 1 >= 20);  // with a straight vertical segment
+#endif
+}
+
+static void WritePpm(const char* dir, const char* name) {
+    if (dir == nullptr)
+        return;
+    const std::string path = std::string(dir) + "/" + name + ".ppm";
+    FILE* f = std::fopen(path.c_str(), "wb");
+    CHECK(f != nullptr);
+    std::fprintf(f, "P6\n240 240\n255\n");
+    for (int i = 0; i < 240 * 240; ++i) {
+        const uint16_t p = g_fb[i];
+        const uint8_t rgb[3] = {static_cast<uint8_t>(((p >> 11) & 31) * 255 / 31),
+                                static_cast<uint8_t>(((p >> 5) & 63) * 255 / 63),
+                                static_cast<uint8_t>((p & 31) * 255 / 31)};
+        std::fwrite(rgb, 1, 3, f);
+    }
+    std::fclose(f);
+}
+
+static void Captures() {
+    const char* dir = std::getenv("CAPTURE_DIR");
+    Rig r;
+    auto refresh_all = [&] {
+        Locked([&] { lv_obj_invalidate(lv_screen_active()); });
+        Pump(r.display, 50);
+    };
+    refresh_all();
+    WritePpm(dir, "1-idle");
+    g_state = kDeviceStateListening;
+    r.display.SetStatus("escuchando");
+    Pump(r.display, 500);
+    refresh_all();
+    WritePpm(dir, "2-listening");
+    r.display.SetChatMessage("user", "hola");
+    Pump(r.display, 500);
+    refresh_all();
+    WritePpm(dir, "3-thinking");
+    r.display.SetChatMessage("assistant", "buenas");
+    g_state = kDeviceStateSpeaking;
+    r.display.SetStatus("hablando");
+    Pump(r.display, 500);
+    refresh_all();
+    WritePpm(dir, "4-speaking");
+    r.display.SetEmotion("sad");
+    Pump(r.display, 500);
+    refresh_all();
+    WritePpm(dir, "5-sad");
+    r.display.SetEmotion("angry");
+    Pump(r.display, 500);
+    refresh_all();
+    WritePpm(dir, "6-angry");
+    g_state = kDeviceStateIdle;
+    r.display.SetStatus("error");
+    r.display.SetEmotion("warning");
+    Pump(r.display, 500);
+    refresh_all();
+    WritePpm(dir, "7-error");
+    r.display.SetEmotion("neutral");
+    Pump(r.display, 500);
+    r.display.ShowNotification("aviso", 3000);
+    Pump(r.display, 200);
+    refresh_all();
+    WritePpm(dir, "8-notification");
+}
+
+static void Cost() {
+    DriverConfig cfg;  // everything on, as on the device
+    cfg.report_ms = 0;
+    cfg.governor = false;
+    cfg.model.blink_min_ms = cfg.model.blink_max_ms = 800;
+    Rig r(cfg);
+    using clock = std::chrono::steady_clock;
+    lv_timer_t* refr = lv_display_get_refr_timer(r.display.Handle());
+    double timer_us = 0, render_us = 0;
+    uint64_t px = 0, rast0 = r.renderer().stats().pixels_rastered;
+    uint32_t frames = 0, draws = 0, allocs = 0;
+    auto run = [&](uint32_t ms) {
+        for (uint32_t t = 0; t < ms; t += 50, ++frames) {
+            g_now_us += 50'000;
+            lv_tick_inc(50);
+            const uint64_t p0 = g_flush.pixels;
+            Locked([&] {
+                lv_timer_set_period(refr, 0x7FFFFFFF);
+                lv_timer_reset(refr);
+                const auto t0 = clock::now();
+                lv_timer_handler();  // our timer: model, layout, rasteriser
+                const auto t1 = clock::now();
+                const uint32_t a0 = g_allocs;
+                lv_refr_now(r.display.Handle());  // LVGL render + flush
+                const auto t2 = clock::now();
+                allocs += g_allocs - a0;
+                timer_us += std::chrono::duration<double, std::micro>(t1 - t0).count();
+                render_us += std::chrono::duration<double, std::micro>(t2 - t1).count();
+            });
+            if (g_flush.pixels != p0)
+                ++draws;
+            px += g_flush.pixels - p0;
+        }
+    };
+    run(4000);  // idle with blinks
+    g_state = kDeviceStateListening;
+    r.display.SetStatus("escuchando");
+    run(2000);
+    r.display.SetChatMessage("user", "hola");
+    run(2000);
+    g_state = kDeviceStateSpeaking;
+    r.display.SetStatus("hablando");
+    r.display.SetChatMessage("assistant", "buenas");
+    run(4000);
+    g_state = kDeviceStateIdle;
+    r.display.SetEmotion("warning");
+    run(1000);
+    Metric("cost_frames", frames);
+    Metric("cost_frames_drawn", draws);
+    Metric("cost_px_flushed_per_frame", double(px) / frames);
+    Metric("cost_px_rastered_per_frame",
+           double(r.renderer().stats().pixels_rastered - rast0) / frames);
+    Metric("cost_lvgl_allocs_per_drawn_frame", draws ? double(allocs) / draws : 0);
+    Metric("cost_host_timer_us_per_frame", timer_us / frames);
+    Metric("cost_host_render_us_per_frame", render_us / frames);
+}
+
+#if CONFIG_SPUC_EXPRESSIONS_OVAL
+static void OvalPixels() {
+    Rig r;
+    const uint16_t black = 0x0000;
+    // Idle: cyan ovals with a black pupil on a black scene.
+    CHECK(Px(64, 70) == C(0x00E5FF));
+    CHECK(Px(176, 70) == C(0x00E5FF));
+    CHECK(Px(64, 108) == black);  // pupil
+    CHECK(Px(10, 108) == black && Px(120, 108) == black && Px(64, 60) == black);
+    // Where a rounded rectangle would still have its straight side, the oval is already black.
+    CHECK(Px(32, 96) == black && Px(32, 120) == black);
+    // Listening: vivid blue.
+    g_state = kDeviceStateListening;
+    r.display.SetStatus("escuchando");
+    Pump(r.display, 500);
+    CHECK(Px(64, 62) == C(0x2979FF));
+    // Thinking (from the user's transcript): lavender, distinct from listening.
+    r.display.SetChatMessage("user", "hola");
+    Pump(r.display, 500);
+    CHECK(r.model().visual() == Visual::kThinking);
+    CHECK(Px(40, 120) == C(0xB388FF));
+    // Speaking: bright green.
+    r.display.SetChatMessage("assistant", "buenas");
+    g_state = kDeviceStateSpeaking;
+    r.display.SetStatus("hablando");
+    Pump(r.display, 500);
+    CHECK(Px(40, 108) == C(0x00E676));
+    // Sad: muted steel blue and drooping lids (the top of the eye is covered).
+    r.display.SetEmotion("sad");
+    Pump(r.display, 500);
+    CHECK(Px(40, 120) == C(0x7E96C8));
+    CHECK(Px(64, 72) == black);
+    r.display.SetEmotion("neutral");
+    Pump(r.display, 500);
+    CHECK(Px(40, 108) == C(0x00E676));
+    // Error: red, flattened and droopy; different from sad.
+    g_state = kDeviceStateIdle;
+    r.display.SetStatus("error");
+    r.display.SetEmotion("warning");
+    Pump(r.display, 500);
+    CHECK(r.model().visual() == Visual::kError);
+    CHECK(Px(64, 126) == C(0xFF1744));
+    CHECK(C(0xFF1744) != C(0x7E96C8));
+    // Notification: amber.
+    r.display.SetEmotion("neutral");
+    Pump(r.display, 500);
+    r.display.ShowNotification("aviso", 3000);
+    Pump(r.display, 300);
+    CHECK(r.model().visual() == Visual::kNotification);
+    CHECK(Px(64, 100) == C(0xFFC400) || Px(40, 108) == C(0xFFC400));
+    Pump(r.display, 1500);
+    CHECK(Px(64, 70) == C(0x00E5FF));
+}
+
+static void OvalBlink() {
+    DriverConfig cfg = Quiet();
+    cfg.model.blink_min_ms = cfg.model.blink_max_ms = 1000;
+    cfg.model.frame_ms = 10;
+    Rig r(cfg);
+    bool closed = false, reopened = false;
+    for (int i = 0; i < 200; ++i) {
+        Pump(r.display, 10, 10);
+        bool all_black = true;
+        for (int y = 66; y < 150; y += 2)
+            all_black = all_black && Px(64, y) == 0;
+        if (all_black)
+            closed = true;
+        if (closed && Px(64, 70) == C(0x00E5FF))
+            reopened = true;
+    }
+    CHECK(closed && reopened);
+}
+
+// The scene stays pure black in every frame: through every look, transitions, blinks, and while
+// the theme switches between light and dark.
+static void BlackScene() {
+    DriverConfig cfg;
+    cfg.report_ms = 0;
+    cfg.model.blink_min_ms = cfg.model.blink_max_ms = 700;
+    Rig r(cfg);
+    LvglTheme light(lv_color_hex(0xFFFFFF), lv_color_hex(0x000000));
+    LvglTheme dark(lv_color_hex(0x000000), lv_color_hex(0xFFFFFF));
+    const int probes[][2] = {{4, 40},   {4, 200},   {120, 60}, {120, 108}, {120, 160},
+                             {236, 40}, {236, 200}, {20, 108}, {220, 108}, {120, 196}};
+    const DeviceState states[] = {kDeviceStateIdle, kDeviceStateListening, kDeviceStateSpeaking,
+                                  kDeviceStateConnecting, kDeviceStateNotifying};
+    const char* emotions[] = {"happy",   "sad",       "angry",   "warning",
+                              "neutral", "surprised", "thinking"};
+    uint32_t frames = 0;
+    for (int i = 0; i < 400; ++i) {
+        if (i % 9 == 0) {
+            g_state = states[(i / 9) % 5];
+            r.display.SetStatus("s");
+        }
+        if (i % 7 == 0)
+            r.display.SetEmotion(emotions[(i / 7) % 7]);
+        if (i % 11 == 0)
+            r.display.SetChatMessage("user", "x");
+        if (i % 5 == 0)
+            r.display.SetTheme((i / 5) % 2 ? &light : &dark);
+        if (i % 50 == 0)
+            Locked([&] { lv_obj_invalidate(lv_screen_active()); });  // full redraw now and then
+        Pump(r.display, 50);
+        for (const auto& p : probes)
+            CHECK(Px(p[0], p[1]) == 0x0000);
+        ++frames;
+    }
+    Metric("black_scene_frames_checked", frames);
+}
+#endif
+
 int main(int argc, char** argv) {
     CHECK(argc == 2);
     lv_init();
@@ -818,6 +1167,20 @@ int main(int argc, char** argv) {
         Metrics_();
     else if (name == "governor")
         Governor();
+    else if (name == "geometry")
+        Geometry();
+    else if (name == "captures")
+        Captures();
+    else if (name == "cost")
+        Cost();
+#if CONFIG_SPUC_EXPRESSIONS_OVAL
+    else if (name == "oval-pixels")
+        OvalPixels();
+    else if (name == "oval-blink")
+        OvalBlink();
+    else if (name == "black-scene")
+        BlackScene();
+#endif
     else if (name == "theme")
         ThemeColours();
     else {

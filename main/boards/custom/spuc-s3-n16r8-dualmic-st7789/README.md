@@ -433,3 +433,12 @@ opciones están desactivadas por defecto; con ellas desactivadas la imagen no ca
 
 Diseño y resultados: `docs/esp32s3-voice-expressions-design.md`. Primera prueba física
 (imagen `aa7b3d93…`, commit `35f9b11`) satisfactoria: `docs/esp32s3-voice-expressions-validation.md`.
+
+## Variante experimental `-expressions-2`: ojos ovalados sobre fondo negro
+
+`spuc-s3-n16r8-dualmic-st7789-expressions-2` = `-expressions-1` + `CONFIG_SPUC_EXPRESSIONS_OVAL=y`
+(desactivado por defecto). Mismo modelo, tiempos, driver y regulador; cambia solo el renderer:
+`expr::OvalEyesRenderer` (`main/display/expression/oval_renderer.{h,cc}`) dibuja elipses reales,
+rasterizadas con enteros en dos imágenes RGB565 persistentes, sobre una escena siempre negra y con
+una paleta pensada para el fondo negro. `-expressions-1` sigue usando `expr::EyesRenderer`.
+Diseño y resultados: `docs/esp32s3-voice-expressions-2.md`. No validada en el dispositivo.

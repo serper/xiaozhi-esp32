@@ -12,6 +12,11 @@
 // task is safe. Nobody that writes to the screen model waits for LVGL, and nothing here touches
 // audio, the protocol or the network.
 #include "display/expression/expression_driver.h"
+#if CONFIG_SPUC_EXPRESSIONS_OVAL
+#include "display/expression/oval_renderer.h"
+#else
+#include "display/expression/eyes_renderer.h"
+#endif
 #include "display/lcd_display.h"
 
 namespace spuc {
@@ -40,6 +45,11 @@ protected:
     void Unlock() override;
 
 private:
+#if CONFIG_SPUC_EXPRESSIONS_OVAL
+    expr::OvalEyesRenderer renderer_;  // expressions-2: ellipses on a black scene
+#else
+    expr::EyesRenderer renderer_;  // expressions-1: nine objects, theme colours
+#endif
     expr::ExpressionDriver driver_;
     expr::DriverConfig config_;
     bool eyes_ready_ = false;

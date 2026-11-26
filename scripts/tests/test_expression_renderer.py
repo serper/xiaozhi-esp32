@@ -23,6 +23,7 @@ FIX = ROOT / "scripts/tests/fixtures"
 LVGL = ROOT / "managed_components/lvgl__lvgl"
 SOURCES = [FIX / "expression_renderer_driver.cc", BOARD / "expression_display.cc", EXPR / "expression_driver.cc",
            EXPR / "eyes_renderer.cc", EXPR / "expression_model.cc"]
+OVAL_SOURCES = SOURCES + [EXPR / "oval_renderer.cc"]
 WRAPS = ["lv_malloc", "lv_malloc_zeroed", "lv_realloc", "lv_timer_ready", "lv_timer_set_period",
          "lv_obj_set_pos", "lv_obj_invalidate"]
 
@@ -52,7 +53,17 @@ class RendererTests(unittest.TestCase):
         if not (base / "lv_conf.h").exists() or (base / "lv_conf.h").read_text() != conf:
             (base / "lv_conf.h").write_text(conf)
         srcs = "\n    ".join(f'"{s}"' for s in SOURCES)
+        oval_srcs = "\n    ".join(f'"{s}"' for s in OVAL_SOURCES)
         wraps = " ".join(f"-Wl,--wrap={w}" for w in WRAPS)
+        target = lambda name, sources, defs: f'''add_executable({name}
+    {sources})
+target_compile_features({name} PRIVATE cxx_std_20)
+target_compile_options({name} PRIVATE -Wall -Wextra -Werror -g)
+target_compile_definitions({name} PRIVATE {defs})
+target_include_directories({name} PRIVATE "{FIX / 'expression_stubs'}" "{ROOT / 'main'}" "{BOARD}")
+target_link_libraries({name} PRIVATE lvgl pthread m)
+target_link_options({name} PRIVATE {wraps})
+'''
         cmake = f'''cmake_minimum_required(VERSION 3.20)
 project(expression_host C CXX)
 set(CONFIG_LV_BUILD_DEMOS OFF CACHE BOOL "" FORCE)
@@ -62,15 +73,8 @@ set(LV_BUILD_CONF_PATH "${{CMAKE_CURRENT_SOURCE_DIR}}/lv_conf.h" CACHE STRING ""
 add_compile_options(-fsanitize=undefined -fno-sanitize-recover=undefined)
 add_link_options(-fsanitize=undefined -fno-sanitize-recover=undefined)
 add_subdirectory("{LVGL}" lvgl)
-add_executable(face
-    {srcs})
-target_compile_features(face PRIVATE cxx_std_20)
-target_compile_options(face PRIVATE -Wall -Wextra -Werror -g)
-target_compile_definitions(face PRIVATE CONFIG_SPUC_EXPRESSIONS=1 CONFIG_SPUC_EXPRESSIONS_DIAG=1)
-target_include_directories(face PRIVATE "{FIX / 'expression_stubs'}" "{ROOT / 'main'}" "{BOARD}")
-target_link_libraries(face PRIVATE lvgl pthread m)
-target_link_options(face PRIVATE {wraps})
-'''
+''' + target("face", srcs, "CONFIG_SPUC_EXPRESSIONS=1 CONFIG_SPUC_EXPRESSIONS_DIAG=1") + target(
+            "face_oval", oval_srcs, "CONFIG_SPUC_EXPRESSIONS=1 CONFIG_SPUC_EXPRESSIONS_DIAG=1 CONFIG_SPUC_EXPRESSIONS_OVAL=1")
         if not (base / "CMakeLists.txt").exists() or (base / "CMakeLists.txt").read_text() != cmake:
             (base / "CMakeLists.txt").write_text(cmake)
         with (base / "build.log").open("w") as log:
@@ -81,7 +85,7 @@ target_link_options(face PRIVATE {wraps})
                                    stderr=subprocess.STDOUT)
         if built.returncode != 0:
             raise RuntimeError((base / "build.log").read_text()[-4000:])
-        cls.binary = base / "build/face"
+        cls.binaries = {"classic": base / "build/face", "oval": base / "build/face_oval"}
 
     @classmethod
     def tearDownClass(cls):
@@ -91,14 +95,15 @@ target_link_options(face PRIVATE {wraps})
             Path(os.environ["EXPRESSION_METRICS_OUT"]).write_text(
                 "".join(f"{k} {v}\n" for k, v in sorted(cls.metrics.items())))
 
-    def run_case(self, name):
-        p = subprocess.run([str(self.binary), name], text=True, capture_output=True, timeout=120)
+    def run_case(self, name, build="classic", env=None):
+        p = subprocess.run([str(self.binaries[build]), name], text=True, capture_output=True, timeout=180,
+                           env={**os.environ, **(env or {})})
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn(f"scenario {name} ok", p.stdout)
         for line in p.stdout.splitlines():
             if line.startswith("METRIC "):
                 _, key, value = line.split()
-                RendererTests.metrics[f"{name}.{key}"] = value
+                RendererTests.metrics[f"{build}.{name}.{key}"] = value
         return p.stdout
 
     def test_nine_objects_created_once_in_the_right_place_base_class_still_gets_the_text(self):
@@ -138,19 +143,143 @@ target_link_options(face PRIVATE {wraps})
         self.run_case("theme")
 
 
+    # ---- expressions-1 renderer: geometry reference and cost for the comparison ----
+    def test_classic_eyes_are_rounded_rectangles_with_straight_sides(self):
+        self.run_case("geometry")
+
+    def test_classic_cost_reference(self):
+        self.run_case("cost")
+
+    # ---- expressions-2 renderer (CONFIG_SPUC_EXPRESSIONS_OVAL) ----
+    def test_oval_three_objects_created_once(self):
+        self.run_case("create", "oval")
+
+    def test_oval_layout(self):
+        self.run_case("layout", "oval")
+
+    def test_oval_sides_follow_a_true_ellipse_without_straight_segments(self):
+        self.run_case("geometry", "oval")
+
+    def test_oval_colours_and_expressions_in_real_pixels(self):
+        self.run_case("oval-pixels", "oval")
+
+    def test_oval_blink_closes_and_opens(self):
+        self.run_case("oval-blink", "oval")
+
+    def test_oval_scene_stays_black_through_transitions_and_theme_changes(self):
+        self.run_case("black-scene", "oval")
+
+    def test_oval_still_face_touches_nothing(self):
+        self.run_case("static", "oval")
+
+    def test_oval_animation_only_redraws_the_eye_rows(self):
+        self.run_case("dirty", "oval")
+
+    def test_oval_no_allocation_per_frame(self):
+        self.run_case("alloc", "oval")
+
+    def test_oval_lock_contract(self):
+        self.run_case("lock", "oval")
+
+    def test_oval_screen_updates_drive_the_face(self):
+        self.run_case("screen", "oval")
+
+    def test_oval_measures_kept_apart(self):
+        self.run_case("metrics", "oval")
+
+    def test_oval_governor(self):
+        self.run_case("governor", "oval")
+
+    def test_oval_cost(self):
+        self.run_case("cost", "oval")
+
+    def test_captures_of_both_renderers(self):
+        out = os.environ.get("EXPRESSION_CAPTURES_OUT")
+        with tempfile.TemporaryDirectory() as d:
+            for build in ("classic", "oval"):
+                target = Path(d) / build
+                target.mkdir()
+                self.run_case("captures", build, {"CAPTURE_DIR": str(target)})
+                self.assertEqual(len(list(target.glob("*.ppm"))), 8)
+            if out:
+                Path(out).mkdir(parents=True, exist_ok=True)
+                for build in ("classic", "oval"):
+                    for f in (Path(d) / build).glob("*.ppm"):
+                        shutil.copy2(f, Path(out) / f"{build}-{f.name}")
+
+
 class SourceContractTests(unittest.TestCase):
-    FACE = [EXPR / "eyes_renderer.cc", EXPR / "eyes_renderer.h", EXPR / "expression_driver.cc",
+    FACE = [EXPR / "eyes_renderer.cc", EXPR / "eyes_renderer.h", EXPR / "oval_renderer.cc", EXPR / "oval_renderer.h",
+            EXPR / "face_renderer.h", EXPR / "expression_driver.cc",
             EXPR / "expression_driver.h", BOARD / "expression_display.cc", BOARD / "expression_display.h"]
 
     def test_no_png_canvas_animation_float_or_per_frame_allocation(self):
+        # The oval renderer draws its own persistent image buffers; everything else is forbidden
+        # to all face files.
+        image_words = ("lv_image", "lv_draw_buf")
         for path in self.FACE:
             c = code(path)
-            for word in ("lv_anim", "lv_canvas", "lv_image", "lv_img", "lv_gif", "png", "lodepng", "lv_malloc",
+            for word in ("lv_anim", "lv_canvas", "lv_img", "lv_gif", "png", "lodepng", "lv_malloc",
                          "lv_free", "malloc(", "calloc(", "realloc(", "new ", "std::vector", "std::string",
-                         "std::function", "std::make_unique", "lv_snapshot", "lv_draw_buf", "opa_layer",
-                         "transform_", "lv_obj_set_style_opa", "bg_grad", "shadow"):
+                         "std::function", "std::make_unique", "lv_snapshot", "opa_layer",
+                         "transform_", "lv_obj_set_style_opa", "bg_grad", "shadow", "sqrt(", "sin(", "cos("):
                 self.assertNotIn(word, c, f"{path.name}: {word}")
+            if path.name not in ("oval_renderer.cc", "oval_renderer.h"):
+                for word in image_words:
+                    self.assertNotIn(word, c, f"{path.name}: {word}")
             self.assertIsNone(re.search(r"\b(float|double)\b", c), path.name)
+
+    def test_oval_buffers_and_images_are_created_once(self):
+        c = code(EXPR / "oval_renderer.cc")
+        create = c[c.index("bool OvalEyesRenderer::Create("):]
+        create = create[:create.index("\n}\n")]
+        rest = c.replace(create, "")
+        for word in ("lv_draw_buf_create", "lv_image_create", "lv_obj_create"):
+            self.assertIn(word, create, word)
+            self.assertNotIn(word, rest, word)  # never per frame
+        self.assertEqual(rest.count("lv_draw_buf_destroy"), 1)  # only in Destroy()
+        # The image source is re-set only when the size of an eye changes.
+        apply = c[c.index("void OvalEyesRenderer::ApplyEye("):]
+        apply = apply[:apply.index("\n}\n")]
+        self.assertLess(apply.index("if (resized)"), apply.index("lv_image_set_src"))
+
+    def test_oval_palette_contrast_on_black_and_distinct_colours(self):
+        text = (BOARD / "expression_display.cc").read_text()
+        block = text[text.index("#if CONFIG_SPUC_EXPRESSIONS_OVAL"):text.index("#else", text.index("#if CONFIG_SPUC_EXPRESSIONS_OVAL"))]
+        colours = dict(re.findall(r"Palette::k(\w+)\)\] = lv_color_hex\(0x([0-9A-Fa-f]{6})\)", block))
+        colours["Sad"] = re.search(r"c\.sad = lv_color_hex\(0x([0-9A-Fa-f]{6})\)", block).group(1)
+        self.assertIn("c.background = lv_color_black()", block)
+        self.assertIn("c.pupil = lv_color_black()", block)
+        self.assertEqual(set(colours), {"Normal", "Listening", "Thinking", "Speaking", "Notice", "System", "Error", "Sad"})
+
+        def lin(v):
+            v /= 255
+            return v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+
+        def lab(h):
+            r, g, b = (lin(int(h[i:i + 2], 16)) for i in (0, 2, 4))
+            x = (0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.95047
+            y = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            z = (0.0193 * r + 0.1192 * g + 0.9505 * b) / 1.08883
+            f = lambda t: t ** (1 / 3) if t > 0.008856 else 7.787 * t + 16 / 116
+            return 116 * f(y) - 16, 500 * (f(x) - f(y)), 200 * (f(y) - f(z)), y
+
+        report = {}
+        for name, h in colours.items():
+            contrast = (lab(h)[3] + 0.05) / 0.05
+            report[name] = round(contrast, 2)
+            self.assertGreaterEqual(contrast, 4.5, f"{name} #{h}: {contrast:.2f}:1 on black")
+        names = sorted(colours)
+        closest = min(((sum((p - q) ** 2 for p, q in zip(lab(colours[a])[:3], lab(colours[b])[:3]))) ** 0.5, a, b)
+                      for i, a in enumerate(names) for b in names[i + 1:])
+        self.assertGreater(closest[0], 25, closest)  # CIE76: every pair clearly distinguishable
+        # The pairs the brief names explicitly.
+        for a, b in (("Listening", "Thinking"), ("Error", "Sad"), ("Normal", "Listening")):
+            d = sum((p - q) ** 2 for p, q in zip(lab(colours[a])[:3], lab(colours[b])[:3])) ** 0.5
+            self.assertGreater(d, 25, (a, b, d))
+            RendererTests.metrics[f"palette.deltaE.{a}-{b}"] = f"{d:.1f}"
+        RendererTests.metrics.update({f"palette.contrast.{k}": v for k, v in report.items()})
+        RendererTests.metrics["palette.closest_pair_deltaE"] = f"{closest[0]:.1f}:{closest[1]}-{closest[2]}"
 
     def test_face_does_not_touch_audio_application_or_protocols(self):
         for path in self.FACE:
@@ -187,7 +316,13 @@ class SourceContractTests(unittest.TestCase):
         guard = guard[:guard.index("endif()")]
         for f in ("expression_model.cc", "eyes_renderer.cc", "expression_driver.cc"):
             self.assertIn(f, guard)
-        self.assertEqual(cmake.count("display/expression/"), 3)  # nothing outside the guard
+        self.assertEqual(cmake.count("display/expression/"), 4)  # nothing outside the guards
+        oval = cmake[cmake.index("if(CONFIG_SPUC_EXPRESSIONS_OVAL)"):]
+        self.assertIn("display/expression/oval_renderer.cc", oval[:oval.index("endif()")])
+        k = kconfig[kconfig.index("config SPUC_EXPRESSIONS_OVAL\n"):]
+        k = k[:k.index("\nconfig ")]
+        self.assertIn("default n", k)
+        self.assertIn("depends on SPUC_EXPRESSIONS", k)
         board = (BOARD / "spuc_s3_board.cc").read_text()
         self.assertIn("#elif CONFIG_SPUC_EXPRESSIONS", board)
         self.assertEqual(len(re.findall(r"#if CONFIG_SPUC_EXPRESSIONS\b", code(BOARD / "expression_display.cc"))), 1)
@@ -195,8 +330,10 @@ class SourceContractTests(unittest.TestCase):
         base = builds["spuc-s3-n16r8-dualmic-st7789-display-rot180-spi40"]
         exp = builds["spuc-s3-n16r8-dualmic-st7789-expressions-1"]
         self.assertEqual(exp, base + ["CONFIG_SPUC_EXPRESSIONS=y", "CONFIG_SPUC_EXPRESSIONS_DIAG=y"])
+        self.assertEqual(builds["spuc-s3-n16r8-dualmic-st7789-expressions-2"], exp + ["CONFIG_SPUC_EXPRESSIONS_OVAL=y"])
         for name, opts in builds.items():
-            self.assertEqual("CONFIG_SPUC_EXPRESSIONS=y" in opts, name.endswith("-expressions-1"), name)
+            self.assertEqual("CONFIG_SPUC_EXPRESSIONS=y" in opts, name.endswith(("-expressions-1", "-expressions-2")), name)
+            self.assertEqual("CONFIG_SPUC_EXPRESSIONS_OVAL=y" in opts, name.endswith("-expressions-2"), name)
 
 
 if __name__ == "__main__":
