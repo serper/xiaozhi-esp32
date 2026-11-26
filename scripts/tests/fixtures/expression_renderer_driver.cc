@@ -6,6 +6,7 @@
 #include <src/misc/cache/instance/lv_image_cache.h>
 
 #include <execinfo.h>
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -14,6 +15,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <initializer_list>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -28,6 +30,10 @@
 #include "display/screen_updates.h"
 
 using namespace expr;
+static constexpr uint32_t kBaseObjects = 13;
+static bool g_base_draws_text =
+    true;  // the stand-in base class sets its label texts, like LcdDisplay  // what the stand-in
+           // SetupUI creates, as LcdDisplay
 
 #if CONFIG_SPUC_EXPRESSIONS_OVAL
 #include "display/expression/oval_renderer.h"
@@ -171,29 +177,90 @@ void SpiLcdDisplay::Unlock() {
     --g_depth;
     g_ui.unlock();
 }
+// Same structure and theme styles as LcdDisplay::SetupUI / SetTheme (default message style,
+// single-line subtitles): a 50 % theme-coloured top bar with the network, mute and battery
+// labels, a transparent status bar with the status and notification labels, and a theme-coloured
+// bottom bar with the subtitle; texts in the theme text colour.
+static void ApplyThemeLikeLcdDisplay(SpiLcdDisplay* d, LvglTheme* t, lv_obj_t* screen,
+                                     lv_obj_t* container, lv_obj_t* top, lv_obj_t* bottom,
+                                     std::initializer_list<lv_obj_t*> labels, bool from_setup) {
+    lv_obj_set_style_text_color(screen, t->text_color(), 0);
+    lv_obj_set_style_bg_color(screen, t->background_color(), 0);
+    lv_obj_set_style_bg_color(container, t->background_color(), 0);
+    lv_obj_set_style_bg_opa(top, LV_OPA_50, 0);
+    lv_obj_set_style_bg_color(top, t->background_color(), 0);
+    lv_obj_set_style_bg_color(bottom, t->background_color(), 0);
+    lv_obj_set_style_text_color(bottom, t->text_color(), 0);
+    if (!from_setup)
+        lv_obj_set_style_bg_opa(bottom, LV_OPA_50, 0);  // as LcdDisplay::SetTheme does
+    for (lv_obj_t* l : labels)
+        lv_obj_set_style_text_color(l, t->text_color(), 0);
+    (void)d;
+}
+
 void SpiLcdDisplay::SetupUI() {
     DisplayLockGuard lock(this);
     lv_obj_t* screen = lv_screen_active();
-    lv_obj_set_style_bg_color(screen, lv_color_hex(0xFFFFFF), 0);
-    auto make = [&](int h) {
-        lv_obj_t* o = lv_obj_create(screen);
-        lv_obj_remove_style_all(o);
-        lv_obj_set_size(o, 240, h);
-        return o;
-    };
-    container_ = make(240);
-    lv_obj_set_style_bg_color(container_, lv_color_hex(0xFFFFFF), 0);
+    LvglTheme* t = static_cast<LvglTheme*>(current_theme_);
+    container_ = lv_obj_create(screen);
+    lv_obj_remove_style_all(container_);
+    lv_obj_set_size(container_, 240, 240);
     lv_obj_set_style_bg_opa(container_, LV_OPA_COVER, 0);
-    emoji_box_ = make(40);
-    top_bar_ = make(20);
-    status_bar_ = make(20);
-    bottom_bar_ = make(20);
+    emoji_box_ = lv_obj_create(screen);
+    lv_obj_remove_style_all(emoji_box_);
+    lv_obj_set_size(emoji_box_, 40, 40);
+    emoji_label_ = lv_label_create(emoji_box_);
+    lv_label_set_text(emoji_label_, "");
+    top_bar_ = lv_obj_create(screen);
+    lv_obj_remove_style_all(top_bar_);
+    lv_obj_set_size(top_bar_, 240, 22);
     lv_obj_set_pos(top_bar_, 0, 0);
+    network_label_ = lv_label_create(top_bar_);
+    lv_label_set_text(network_label_, "WiFi");
+    lv_obj_set_pos(network_label_, 4, 3);
+    mute_label_ = lv_label_create(top_bar_);
+    lv_label_set_text(mute_label_, "");
+    lv_obj_set_pos(mute_label_, 190, 3);
+    battery_label_ = lv_label_create(top_bar_);
+    lv_label_set_text(battery_label_, "BAT");
+    lv_obj_set_pos(battery_label_, 205, 3);
+    status_bar_ = lv_obj_create(screen);
+    lv_obj_remove_style_all(status_bar_);
+    lv_obj_set_size(status_bar_, 240, 22);
     lv_obj_set_pos(status_bar_, 0, 0);
-    lv_obj_set_pos(bottom_bar_, 0, 220);
+    notification_label_ = lv_label_create(status_bar_);
+    lv_label_set_text(notification_label_, "");
+    lv_obj_set_pos(notification_label_, 60, 3);
+    lv_obj_add_flag(notification_label_, LV_OBJ_FLAG_HIDDEN);
+    status_label_ = lv_label_create(status_bar_);
+    lv_label_set_text(status_label_, "Inicializando");
+    lv_obj_set_pos(status_label_, 70, 3);
+    bottom_bar_ = lv_obj_create(screen);
+    lv_obj_remove_style_all(bottom_bar_);
+    lv_obj_set_size(bottom_bar_, 240, 24);
+    lv_obj_set_pos(bottom_bar_, 0, 216);
+    lv_obj_set_style_bg_opa(bottom_bar_, LV_OPA_COVER, 0);  // lv_obj default in the firmware
+    chat_message_label_ = lv_label_create(bottom_bar_);
+    lv_label_set_text(chat_message_label_, "");
+    lv_obj_set_pos(chat_message_label_, 6, 4);
+    lv_obj_add_flag(bottom_bar_, LV_OBJ_FLAG_HIDDEN);
+    low_battery_popup_ = lv_obj_create(screen);
+    lv_obj_add_flag(low_battery_popup_, LV_OBJ_FLAG_HIDDEN);
+    ApplyThemeLikeLcdDisplay(this, t, screen, container_, top_bar_, bottom_bar_,
+                             {network_label_, status_label_, notification_label_, mute_label_,
+                              battery_label_, chat_message_label_, emoji_label_},
+                             true);
     setup_ui_called_ = true;
 }
-void SpiLcdDisplay::SetStatus(const char*) { ++base_status_calls; }
+void SpiLcdDisplay::SetStatus(const char* status) {
+    ++base_status_calls;
+    DisplayLockGuard lock(this);
+    if (status_label_ == nullptr || !g_base_draws_text)
+        return;
+    lv_label_set_text(status_label_, status ? status : "");
+    lv_obj_remove_flag(status_label_, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(notification_label_, LV_OBJ_FLAG_HIDDEN);
+}
 bool SpiLcdDisplay::SetEmotion(const char*) {
     ++base_emotion_calls;
     return true;
@@ -202,14 +269,40 @@ void SpiLcdDisplay::SetChatMessage(const char* role, const char* content) {
     ++base_chat_calls;
     last_chat_role = role ? role : "";
     last_chat_content = content ? content : "";
+    DisplayLockGuard lock(this);
+    if (chat_message_label_ == nullptr || !g_base_draws_text)
+        return;
+    lv_label_set_text(chat_message_label_, last_chat_content.c_str());
+    if (last_chat_content.empty())
+        lv_obj_add_flag(bottom_bar_, LV_OBJ_FLAG_HIDDEN);
+    else
+        lv_obj_remove_flag(bottom_bar_, LV_OBJ_FLAG_HIDDEN);
 }
 void SpiLcdDisplay::RemoveChatMessage(const char*, const char*) {}
 void SpiLcdDisplay::ClearChatMessages() {}
-void SpiLcdDisplay::ShowNotification(const char*, int) { ++base_notification_calls; }
+void SpiLcdDisplay::ShowNotification(const char* text, int) {
+    ++base_notification_calls;
+    DisplayLockGuard lock(this);
+    if (notification_label_ == nullptr || !g_base_draws_text)
+        return;
+    lv_label_set_text(notification_label_, text ? text : "");
+    lv_obj_remove_flag(notification_label_, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(status_label_, LV_OBJ_FLAG_HIDDEN);
+}
 void SpiLcdDisplay::ShowNotification(const std::string& n, int ms) {
     ShowNotification(n.c_str(), ms);
 }
-void SpiLcdDisplay::SetTheme(Theme* t) { current_theme_ = t; }
+void SpiLcdDisplay::SetTheme(Theme* theme) {
+    DisplayLockGuard lock(this);
+    current_theme_ = theme;
+    if (container_ == nullptr)
+        return;
+    ApplyThemeLikeLcdDisplay(this, static_cast<LvglTheme*>(theme), lv_screen_active(), container_,
+                             top_bar_, bottom_bar_,
+                             {network_label_, status_label_, notification_label_, mute_label_,
+                              battery_label_, chat_message_label_, emoji_label_},
+                             false);
+}
 bool SpiLcdDisplay::AddTextGlyphs(const std::vector<TestGlyph>&, uint8_t) { return true; }
 
 // ------------------------------------------------------------------ helpers
@@ -301,7 +394,8 @@ static size_t HeapUsed() {
 static void Create() {
     Rig r;
     CHECK(r.renderer().object_count() == kFaceObjects);
-    CHECK(ScreenObjects() == 5 + kFaceObjects);  // the five of the base class and the face
+    CHECK(ScreenObjects() ==
+          kBaseObjects + kFaceObjects);  // the five of the base class and the face
     lv_obj_t* screen = lv_screen_active();
     CHECK(lv_obj_get_index(r.renderer().container()) == 1);
     CHECK(lv_obj_get_index(r.display.top_bar()) > 1);
@@ -319,7 +413,7 @@ static void Create() {
             r.display.ShowNotification("aviso", 2000);
         Pump(r.display, 100);
     }
-    CHECK(ScreenObjects() == 5 + kFaceObjects);
+    CHECK(ScreenObjects() == kBaseObjects + kFaceObjects);
     CHECK(r.renderer().object_count() == kFaceObjects);
     // Created once: a second Init is refused and builds nothing.
     EyeColors colours{};
@@ -333,7 +427,7 @@ static void Create() {
                                         ports);
     });
     CHECK(!again);
-    CHECK(ScreenObjects() == 5 + kFaceObjects);
+    CHECK(ScreenObjects() == kBaseObjects + kFaceObjects);
     // A status line (written on every state change) wakes the face at once.
     Pump(r.display, 2000);
     g_state = kDeviceStateListening;
@@ -623,7 +717,10 @@ static void Alloc() {
             });
         }
     };
-    // Phase 1: our code (model, renderer, timer, metrics, events) must never allocate.
+    // Phase 1: our code (model, renderer, timer, metrics, events) must never allocate. The
+    // stand-in base class stops setting label texts here: lv_label_set_text copies the string
+    // (the firmware's LcdDisplay does the same); that is the text, not the face.
+    g_base_draws_text = false;
     uint32_t base = g_allocs;
     g_trace_alloc = std::getenv("TRACE_ALLOC") != nullptr;
     uint32_t changes0 = r.display.driver().metrics().timer_changes;
@@ -639,6 +736,7 @@ static void Alloc() {
     }
     g_trace_alloc = false;
     const uint32_t ours = g_allocs - base;
+    g_base_draws_text = true;
     const uint32_t changed = r.display.driver().metrics().timer_changes - changes0;
     Locked([&] { lv_timer_set_period(refr, LV_DEF_REFR_PERIOD); });
     // Phase 2: LVGL's own render of the changed areas. LVGL 9 creates its draw tasks on its heap
@@ -971,6 +1069,28 @@ static void Captures() {
     Pump(r.display, 200);
     refresh_all();
     WritePpm(dir, "8-notification");
+#if CONFIG_SPUC_EXPRESSIONS_OVAL
+    // Bars and texts in the light theme: as the candidate 25a73e46 drew them (only the base
+    // class's theme styles), and with the dark chrome of this iteration; then the dark theme.
+    LvglTheme light(lv_color_hex(0xFFFFFF), lv_color_hex(0x000000));
+    LvglTheme dark(lv_color_hex(0x000000), lv_color_hex(0xFFFFFF));
+    Pump(r.display, 3000);
+    g_state = kDeviceStateSpeaking;
+    r.display.SetStatus("Hablando");
+    r.display.SetChatMessage("assistant", "Son las tres y diez");
+    r.display.SpiLcdDisplay::SetTheme(&light);  // base class only = before this iteration
+    Pump(r.display, 500);
+    refresh_all();
+    WritePpm(dir, "chrome-light-before");
+    r.display.SetTheme(&light);
+    Pump(r.display, 50);
+    refresh_all();
+    WritePpm(dir, "chrome-light-after");
+    r.display.SetTheme(&dark);
+    Pump(r.display, 50);
+    refresh_all();
+    WritePpm(dir, "chrome-dark-after");
+#endif
 }
 
 static void Cost() {
@@ -1141,6 +1261,138 @@ static void BlackScene() {
 }
 #endif
 
+// ------------------------------------------------------------------ bars and texts (chrome)
+static double Luma(uint16_t p) {
+    auto lin = [](double v) {
+        return v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4);
+    };
+    const double r = lin(((p >> 11) & 31) / 31.0), g = lin(((p >> 5) & 63) / 63.0),
+                 b = lin((p & 31) / 31.0);
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+struct BarSample {
+    uint16_t background;  // most frequent pixel of the bar
+    uint16_t text;        // brightest pixel if the background is dark, darkest otherwise
+    double contrast;
+    uint32_t text_pixels;
+};
+
+static BarSample SampleBar(int y0, int y1) {
+    std::vector<uint32_t> hist(65536, 0);
+    for (int y = y0; y < y1; ++y)
+        for (int x = 0; x < 240; ++x)
+            ++hist[Px(x, y)];
+    uint16_t bg = 0;
+    for (uint32_t c = 0; c < 65536; ++c)
+        if (hist[c] > hist[bg])
+            bg = static_cast<uint16_t>(c);
+    const bool dark = Luma(bg) < 0.5;
+    uint16_t ext = bg;
+    uint32_t n = 0;
+    for (uint32_t c = 0; c < 65536; ++c) {
+        if (!hist[c] || c == bg)
+            continue;
+        if (dark ? Luma(c) > Luma(ext) : Luma(c) < Luma(ext))
+            ext = static_cast<uint16_t>(c);
+    }
+    for (int y = y0; y < y1; ++y)
+        for (int x = 0; x < 240; ++x)
+            if (Px(x, y) == ext)
+                ++n;
+    const double a = Luma(bg), b = Luma(ext);
+    return {bg, ext, (std::max(a, b) + 0.05) / (std::min(a, b) + 0.05), n};
+}
+
+static void Chrome() {
+    Rig r;
+    LvglTheme light(lv_color_hex(0xFFFFFF), lv_color_hex(0x000000));
+    LvglTheme dark(lv_color_hex(0x000000), lv_color_hex(0xFFFFFF));
+    struct Case {
+        const char* name;
+        LvglTheme* theme;
+    } cases[] = {{"light", &light}, {"dark", &dark}};
+    for (const Case& c : cases) {
+        r.display.SetTheme(c.theme);
+        // Status, then a notification over it, and a subtitle, in several states.
+        const DeviceState states[] = {kDeviceStateIdle, kDeviceStateListening,
+                                      kDeviceStateSpeaking};
+        const char* status[] = {"En espera", "Escuchando", "Hablando"};
+        for (int i = 0; i < 3; ++i) {
+            g_state = states[i];
+            r.display.SetStatus(status[i]);
+            r.display.SetChatMessage(i == 2 ? "assistant" : "user", "Hola, que tal");
+            Pump(r.display, 400);
+            Locked([&] { lv_obj_invalidate(lv_screen_active()); });
+            Pump(r.display, 50);
+            const BarSample top = SampleBar(0, 22), bottom = SampleBar(216, 240);
+            std::printf(
+                "METRIC chrome_%s_%d_top_bg_rgb565 %u\nMETRIC chrome_%s_%d_top_text_rgb565 %u\n",
+                c.name, i, top.background, c.name, i, top.text);
+            Metric((std::string("chrome_") + c.name + "_top_contrast_" + std::to_string(i)).c_str(),
+                   top.contrast);
+            Metric(
+                (std::string("chrome_") + c.name + "_bottom_contrast_" + std::to_string(i)).c_str(),
+                bottom.contrast);
+            CHECK(top.text_pixels > 10 && bottom.text_pixels > 10);
+#if CONFIG_SPUC_EXPRESSIONS_OVAL
+            // expressions-2: black bars and near-white text, whatever the theme.
+            CHECK(top.background == 0x0000 && bottom.background == 0x0000);
+            CHECK(top.text == C(0xF5F5F5) && bottom.text == C(0xF5F5F5));
+            CHECK(top.contrast > 15 && bottom.contrast > 15);
+#else
+            // expressions-1 is unchanged: the bars follow the theme.
+            CHECK(top.background == (c.theme == &light ? 0xFFFF : 0x0000));
+            CHECK(top.text == (c.theme == &light ? 0x0000 : 0xFFFF));
+#endif
+        }
+        r.display.ShowNotification("Conectado a la red", 3000);
+        Pump(r.display, 200);
+        const BarSample note = SampleBar(0, 22);
+        Metric((std::string("chrome_") + c.name + "_notification_contrast").c_str(), note.contrast);
+#if CONFIG_SPUC_EXPRESSIONS_OVAL
+        CHECK(note.background == 0x0000 && note.text == C(0xF5F5F5));
+#endif
+        Pump(r.display, 3000);
+    }
+#if CONFIG_SPUC_EXPRESSIONS_OVAL
+    // The bars stay black frame after frame while the face animates and the theme flips.
+    DriverConfig cfg;
+    (void)cfg;
+    for (int i = 0; i < 120; ++i) {
+        if (i % 10 == 0)
+            r.display.SetTheme(i % 20 ? &light : &dark);
+        if (i % 15 == 0) {
+            g_state = i % 30 ? kDeviceStateSpeaking : kDeviceStateListening;
+            r.display.SetStatus(i % 30 ? "Hablando" : "Escuchando");
+        }
+        Pump(r.display, 50);
+        for (int x : {45, 60, 180, 239})
+            CHECK(Px(x, 1) == 0x0000 && Px(x, 21) == 0x0000);
+        for (int x : {2, 200, 239})
+            CHECK(Px(x, 217) == 0x0000 && Px(x, 238) == 0x0000);
+    }
+#endif
+    // Restyling allocates nothing once each theme has been applied once, and a settled screen
+    // is not refreshed again.
+    r.display.SetTheme(&light);
+    r.display.SetTheme(&dark);
+    Pump(r.display, 500);
+    const uint32_t a0 = g_allocs;
+    for (int i = 0; i < 20; ++i)
+        r.display.SetTheme(i % 2 ? &light : &dark);
+    Metric("chrome_allocs_20_theme_changes", g_allocs - a0);
+    CHECK(g_allocs - a0 == 0);
+    g_state = kDeviceStateIdle;
+    r.display.SetStatus("En espera");
+    r.display.SetChatMessage("system", "");
+    Pump(r.display, 1000);
+    g_flush.Reset();
+    Pump(r.display, 10000);
+    Metric("chrome_settled_pixels_10s", g_flush.pixels);
+    CHECK(g_flush.pixels == 0);
+}
+
 int main(int argc, char** argv) {
     CHECK(argc == 2);
     lv_init();
@@ -1167,6 +1419,8 @@ int main(int argc, char** argv) {
         Metrics_();
     else if (name == "governor")
         Governor();
+    else if (name == "chrome")
+        Chrome();
     else if (name == "geometry")
         Geometry();
     else if (name == "captures")

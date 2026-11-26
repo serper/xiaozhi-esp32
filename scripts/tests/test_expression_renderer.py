@@ -193,6 +193,12 @@ add_subdirectory("{LVGL}" lvgl)
     def test_oval_cost(self):
         self.run_case("cost", "oval")
 
+    def test_classic_bars_still_follow_the_theme(self):
+        self.run_case("chrome")
+
+    def test_oval_bars_and_texts_light_on_black_in_both_themes(self):
+        self.run_case("chrome", "oval")
+
     def test_captures_of_both_renderers(self):
         out = os.environ.get("EXPRESSION_CAPTURES_OUT")
         with tempfile.TemporaryDirectory() as d:
@@ -200,7 +206,7 @@ add_subdirectory("{LVGL}" lvgl)
                 target = Path(d) / build
                 target.mkdir()
                 self.run_case("captures", build, {"CAPTURE_DIR": str(target)})
-                self.assertEqual(len(list(target.glob("*.ppm"))), 8)
+                self.assertEqual(len(list(target.glob("*.ppm"))), 8 if build == "classic" else 11)
             if out:
                 Path(out).mkdir(parents=True, exist_ok=True)
                 for build in ("classic", "oval"):

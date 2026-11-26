@@ -37,6 +37,7 @@ public:
 
     lv_display_t* Handle() { return display_; }
     lv_obj_t* top_bar() { return top_bar_; }
+    lv_obj_t* bottom_bar() { return bottom_bar_; }
     lv_obj_t* emoji_box() { return emoji_box_; }
     lv_obj_t* container() { return container_; }
     Theme* theme() { return current_theme_; }
@@ -54,6 +55,15 @@ protected:
     lv_obj_t* top_bar_ = nullptr;
     lv_obj_t* status_bar_ = nullptr;
     lv_obj_t* bottom_bar_ = nullptr;
+    // The labels of the real LvglDisplay / LcdDisplay, with the same names.
+    lv_obj_t* network_label_ = nullptr;
+    lv_obj_t* status_label_ = nullptr;
+    lv_obj_t* notification_label_ = nullptr;
+    lv_obj_t* mute_label_ = nullptr;
+    lv_obj_t* battery_label_ = nullptr;
+    lv_obj_t* chat_message_label_ = nullptr;
+    lv_obj_t* emoji_label_ = nullptr;
+    lv_obj_t* low_battery_popup_ = nullptr;
     Theme* current_theme_ = nullptr;
     bool setup_ui_called_ = false;
 };

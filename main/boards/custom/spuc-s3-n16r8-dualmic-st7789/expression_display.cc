@@ -102,6 +102,9 @@ void ExpressionDisplay::SetupUI() {
         return;
     }
     lv_obj_add_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
+#if CONFIG_SPUC_EXPRESSIONS_OVAL
+    ApplyDarkChrome();
+#endif
     eyes_ready_ = true;
     ESP_LOGI(TAG, "face ready: %u LVGL objects, model %u B",
              static_cast<unsigned>(driver_.renderer().object_count()),
@@ -157,9 +160,48 @@ void ExpressionDisplay::SetTheme(Theme* theme) {
     if (!eyes_ready_)
         return;
     DisplayLockGuard lock(this);
-    if (lock)
-        driver_.SetColors(ColorsFromTheme(theme));
+    if (!lock)
+        return;
+    driver_.SetColors(ColorsFromTheme(theme));
+#if CONFIG_SPUC_EXPRESSIONS_OVAL
+    ApplyDarkChrome();  // the base class has just put the theme colours back
+#endif
 }
+
+#if CONFIG_SPUC_EXPRESSIONS_OVAL
+namespace {
+// Near-white text on pure black: WCAG contrast 19.3:1. A slightly warm grey instead of pure
+// white glares less at full brightness and still reads at 10 %.
+constexpr uint32_t kChromeText = 0xF5F5F5;
+}  // namespace
+
+void ExpressionDisplay::ApplyDarkChrome() {
+    const lv_color_t black = lv_color_black();
+    const lv_color_t text = lv_color_hex(kChromeText);
+    // Behind everything (also behind the face's own black scene).
+    lv_obj_t* screen = lv_screen_active();
+    lv_obj_set_style_bg_color(screen, black, 0);
+    lv_obj_set_style_text_color(screen, text, 0);
+    if (container_ != nullptr) {
+        lv_obj_set_style_bg_image_src(container_, nullptr, 0);
+        lv_obj_set_style_bg_color(container_, black, 0);
+    }
+    // Opaque black bars: the theme gives them 50 % of its background, which over black is grey.
+    for (lv_obj_t* bar : {top_bar_, bottom_bar_}) {
+        if (bar == nullptr)
+            continue;
+        lv_obj_set_style_bg_color(bar, black, 0);
+        lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
+        lv_obj_set_style_text_color(bar, text, 0);
+    }
+    for (lv_obj_t* label : {network_label_, status_label_, notification_label_, mute_label_,
+                            battery_label_, chat_message_label_, emoji_label_}) {
+        if (label != nullptr)
+            lv_obj_set_style_text_color(label, text, 0);
+    }
+    // The low battery popup keeps its own red background and white text.
+}
+#endif
 
 bool ExpressionDisplay::Lock(int timeout_ms) {
     const bool ok = SpiLcdDisplay::Lock(timeout_ms);

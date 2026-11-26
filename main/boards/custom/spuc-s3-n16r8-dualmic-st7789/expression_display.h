@@ -43,6 +43,12 @@ public:
 protected:
     bool Lock(int timeout_ms = 0) override;
     void Unlock() override;
+#if CONFIG_SPUC_EXPRESSIONS_OVAL
+    // expressions-2: the status bar, the subtitle bar and their labels are drawn light on black,
+    // whatever the theme, like the eye scene. Called with the display lock held, after the base
+    // class has applied its own (theme) styles.
+    void ApplyDarkChrome();
+#endif
 
 private:
 #if CONFIG_SPUC_EXPRESSIONS_OVAL
