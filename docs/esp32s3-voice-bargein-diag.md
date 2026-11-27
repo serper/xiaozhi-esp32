@@ -174,3 +174,104 @@ Imagen compilada desde `1b84321` con las opciones de release y las mismas línea
 
 Manifiesto: `tmp/build/candidate-1b84321-SHA256SUMS` (`fc35ba9c…`, fuera de Git). Sus objetos son
 idénticos a los revisados, salvo los descriptores con la fecha de compilación.
+
+## 8. Revisión 2 (offline, no instalada)
+
+Motivo: en la fase D (`ea3fc87c`) hubo 0 estimaciones válidas de 185. La auditoría
+encontró que la convención temporal y de signos es correcta, pero que el estimador rechazaba
+como ambiguas la mayoría de las estimaciones aunque el máximo estuviera en el lag correcto.
+Además, el muestreo caía casi siempre fuera de Speaking. Código en `112524d`, solo dentro de
+`CONFIG_SPUC_BARGEIN_DIAG` (desactivado por defecto). No cambian el PCM del AFE ni el de
+subida, AEC/VAD/WakeNet, EPWT60, el volumen ni el rango (−32..160).
+
+### 8.1 Cambios
+
+| Área | Revisión 1 | Revisión 2 |
+|---|---|---|
+| Estimador | sin filtrado, guarda de 8 muestras | preénfasis 0,95 sobre copias del reporter (`Buffers::work`), guarda de 48 (Kconfig `SPUC_BARGEIN_DIAG_GUARD`, `SPUC_BARGEIN_DIAG_PREEMPHASIS`) |
+| Referencia insuficiente | barrido completo de lags y marca de borde espuria | se comprueba la energía bruta primero y se salta el barrido (`kSkipped`); sin borde si no hay correlación |
+| Instantánea | pedida en cada informe, en cualquier estado | pedida solo en Speaking, armada con un bloque de referencia ≥ −40 dBFS y cancelada fuera de Speaking; nunca hay más de una |
+| Informe con retraso | calcula siempre | si `late` > 2,5 s descarta la instantánea (`xc=late`), no la encola |
+| VAD | una línea por transición (65 % de los eventos) | agregado por ventana (`vad=subidas/ms_activo/estado`); detalle por bin de 100 ms en `bi-snap ch=vad` alrededor de cada stop o stt |
+| Ventana | implícita | `win=` y `late=` en ms en la línea `bi` |
+| Micrófonos | energía total de m1 | `bi-mic`: m1 y m2 con RMS total, media (DC, en décimas de LSB), RMS sin DC y RMS sin DC del bloque de 100 ms más silencioso |
+| D2K2 | sin fijar a núcleo | igual por defecto; opción de evaluación `SPUC_BARGEIN_DIAG_REPORTER_CORE1` (n). `bi-xc` imprime el núcleo al principio y al final de cada estimación |
+
+Nuevas líneas: `bi-mic`, `bi-xc` (estimación y contadores `n/gated/late/req/cancel/rs`) y
+`bi-snap ch=vad`. La línea `bi` deja de llevar la estimación.
+
+### 8.2 Validación offline
+
+Herramienta `scripts/tests/fixtures/bargein_delay_eval.cc`: usa la cabecera real con voz
+sintética (pulsos glóticos, formantes, ruido sordo y pausas), altavoz con paso alto y
+saturación, eco directo, reflexión discreta o cola difusa, y ruido de baja frecuencia. Se
+probaron 6 escenas × 6 desfases conocidos × 400 instantáneas, y cada configuración ve las
+mismas instantáneas. El test `test_delay_evaluation_revision2` ejecuta el modo rápido.
+
+Media sobre 30 celdas con desfase dentro del rango (0, 8, 40, 100 y 150 muestras):
+
+| Configuración | válida y correcta | válida pero errónea | máximo en el lag correcto | concentración de las válidas (±4) |
+|---|---|---|---|---|
+| r1 (guarda 8) | 17,0 % | 0,4 % | 67 % | 97 % |
+| solo guarda 48 | 20,6 % | 2,4 % | 67 % | 91 % |
+| solo preénfasis | 58,2 % | 0,2 % | 95 % | 99 % |
+| r2 (ambas) | 59,6 % | 0,4 % | 95 % | 99 % |
+
+- La mejora la aporta el preénfasis. La guarda de 48 sola apenas mejora y multiplica por 6
+  las válidas erróneas; combinada con el preénfasis añade +1,4 puntos sin más errores.
+- El peor caso es la cola difusa a −3 dB con saturación: r2 da 34–50 % válidas y correctas,
+  frente a 5–17 % en r1. Con SNR −5 dB, 42–51 % frente a 1–13 %.
+- **Límite estructural:** con un desfase real fuera del rango (300 muestras), r2 marca como
+  válidas entre el 8 y el 46 % (media 27 %) en lags erróneos, que son alias del periodo de la
+  voz. Esas estimaciones están dispersas (concentración ~21 %), mientras que dentro del rango
+  se agrupan (~99 %).
+  - Regla de análisis: un desfase solo se acepta si las estimaciones válidas se concentran
+    (≥ 80 % en ±4 muestras con al menos 10 válidas). Una dispersión alta indica desfase fuera
+    del rango o señal insuficiente.
+- La voz estrictamente periódica conserva un segundo pico a un periodo de distancia con
+  cualquier configuración (test `TestRevisionOnVoicedSignal`).
+
+Coste en el host por estimación: r1 28,7 µs, r2 33,6 µs (+17 %); la ruta con referencia
+insuficiente cuesta 0,3 µs (~1 %). En el dispositivo, r1 midió unos 11 ms como mínimo; para r2
+se esperan unos 12–13 ms (inferencia por la proporción del host). Además, fuera de Speaking
+no se pide instantánea, que en la fase D eran 169 de 185.
+
+### 8.3 Binarios y recursos (IDF v6.0.3, mismo entorno)
+
+- **Flag desactivado:** idéntico al flag desactivado de r1 (0 funciones distintas). Frente a
+  `ecc8dcb` (instalado) difieren las mismas 4 funciones de siempre, solo por constantes de
+  número de línea.
+- **De r1 a r2 con flag activado (por objeto):** cambian `diag_2k2_report.cc`, `BargeinBlock`
+  y, por el desplazamiento de 1280 B en `Buffers` (verificado: `addmi +0x500`),
+  `RecordEvent`, `OnUplink`, `SetOutputVolume` y el constructor del codec.
+- **Recursos:**
+  - Flash: +2848 B frente a `ea3fc87c`.
+  - bss: +48 B.
+  - PSRAM: 37 808 B (+9472: la ventana de frames pasa a 8 palabras y hay 8 KB de copias de
+    trabajo).
+  - `BargeinBlock`: marco de 112 → 128 B y +59 instrucciones (2 sumas más por muestra y el
+    armado).
+  - D2K2, peor camino (`bi-snap`): +240 B frente a r1 (`Events` 96 + `Snapshot` 576, ambas
+    `noinline`). Con los 1752 B libres medidos en la fase D, se esperan unos 1,5 KB libres
+    (inferencia).
+
+### 8.4 Candidata r2
+
+Compilada desde `112524d` con las mismas líneas que `ea3fc87c`; las opciones nuevas quedan
+en su valor por defecto.
+
+| Artefacto | SHA-256 |
+|---|---|
+| `xiaozhi.bin` (2 659 072 B) | `6ef54331ccf9b82d5e7e6e45bf0aec21f063add0d0d42cf414bf06f4398e4d61` |
+| `xiaozhi.elf` | `d1f7315ca636eec8736dfe03eef0be50d0541568f388b4d0b1d4d5263f4a3091` |
+| `xiaozhi.map` | `674a795cf69f21424faf0a0db96334c849828fb620e157fd0e084133f741cfce` |
+| `sdkconfig` | `95f55d7fa25a4eba5f9f21eea10ef164afa0e88d5fe6557b54df9073e2cdd68d` |
+
+Manifiesto: `tmp/build/candidate-112524d-SHA256SUMS` (`38edf365…`, fuera de Git).
+
+### 8.5 Pendiente de validación física (no autorizada)
+
+Pila de D2K2 en los volcados con la línea VAD; coste real de la estimación y del hook de
+bloque; tasa de estimaciones válidas y su concentración en Speaking; utilidad de `bi-mic`
+para el protocolo de ruido N0–N4; comparación de núcleos solo si se compila la opción de
+núcleo 1.
