@@ -361,7 +361,12 @@ class RecoveryContractTests(unittest.TestCase):
             self.assertEqual(has, name == VARIANT_P4, name)
         p4 = builds[VARIANT_P4]
         base = builds["spuc-s3-n16r8-dualmic-st7789-expressions-2"]
-        self.assertEqual([o for o in p4 if "AFE_RECOVERY" not in o], base)
+        # P4 adds only its recovery options and the Tmr Svc stack (2048 -> 3072 B, measured
+        # high-water mark 48 B in the first P4 trial; see docs/esp32s3-voice-p4-afe-recovery.md).
+        self.assertEqual([o for o in p4 if "AFE_RECOVERY" not in o and "TIMER_TASK_STACK" not in o], base)
+        self.assertEqual([o for o in p4 if "TIMER_TASK_STACK" in o], ["CONFIG_FREERTOS_TIMER_TASK_STACK_DEPTH=3072"])
+        for name, opts in builds.items():
+            self.assertEqual(any("TIMER_TASK_STACK" in o for o in opts), name == VARIANT_P4, name)
         self.assertEqual(sorted(o for o in p4 if "AFE_RECOVERY" in o),
                          ["CONFIG_SPUC_AFE_RECOVERY_EPISODE=y", "CONFIG_SPUC_AFE_RECOVERY_NOTIFY=y",
                           "CONFIG_SPUC_AFE_RECOVERY_PURGE_MS=60", "CONFIG_SPUC_AFE_RECOVERY_TIMEOUT_MS=100"])

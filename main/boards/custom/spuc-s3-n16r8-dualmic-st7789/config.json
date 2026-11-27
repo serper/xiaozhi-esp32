@@ -480,7 +480,8 @@
                 "CONFIG_SPUC_AFE_RECOVERY_EPISODE=y",
                 "CONFIG_SPUC_AFE_RECOVERY_NOTIFY=y",
                 "CONFIG_SPUC_AFE_RECOVERY_PURGE_MS=60",
-                "CONFIG_SPUC_AFE_RECOVERY_TIMEOUT_MS=100"
+                "CONFIG_SPUC_AFE_RECOVERY_TIMEOUT_MS=100",
+                "CONFIG_FREERTOS_TIMER_TASK_STACK_DEPTH=3072"
             ]
         }
     ]
