@@ -269,3 +269,115 @@ opciones de release:
 
 **Consecuencia.** La candidata autorizada (`b097ea7`, `a159c941…`) se retira y no se instala. La
 nueva (`f23ca9c`, `fc3d2096…`) necesita autorización explícita.
+
+## 10. Primer ensayo físico (`fc3d2096…`, una sola sesión)
+
+**Instalación.**
+- Una escritura en `0x20000`, verificada con `verify-flash` y SHA-256 de la lectura de vuelta.
+- Antes de escribir, la imagen instalada era `f3fd9871…`, también verificada.
+- Bootloader, tabla de particiones, NVS, otadata, phy_init y assets quedaron idénticos antes y
+  después de la escritura.
+- Un único arranque (POWERON al abrir el puerto) y captura de 1800 s.
+- Manifiesto `tmp/physical-p4/SHA256SUMS` (`390e0aab…`). Log `b7a6e844…`. Análisis
+  `tmp/p4/trial1-analysis.json` (`d671f558…`).
+
+**Hechos registrados por UART.**
+- 1 reset, 0 panic, WDT, canarios de pila o líneas `E`.
+- ELF `4f873fda…` y EPWT60 activo. Opus decodifica en el núcleo 1 (`oaff=1`, `chg=0`).
+- Una sesión: «Alexa» detectada a 351,9 s, 16 turnos, último Speaking a 698 s.
+- 89 s de reproducción continua, con tramos de hasta 45 s.
+- P4 al final: 33 episodios, resets confirmados 33/33, 198 bloques purgados (6 por episodio),
+  33 `expired` (uno por episodio), 0 timeouts. Recuperación media de 0,53 ms y máxima de 1,5 ms.
+- 0 tormentas y ninguna ventana activa sin feed. Durante los episodios, el mayor intervalo entre
+  feeds fue de 85 ms. El de 450 ms coincide con la apertura de sesión, igual que en v1.1.
+- I²S: 2 descartes. Opus: `encdrop`, `dfull` y `dstale` a 0. UDP perdidos: 0. SRAM mínima 33 468 B.
+
+**Reproducción continua (ventanas con ≥ 70 tramas decodificadas), comparada con capturas anteriores.**
+
+| Captura | Segundos | Ventanas en tormenta | Bloques/s a la AFE | Resets/s | Bloques ≥ 60 ms | Feed máx. |
+|---|---|---|---|---|---|---|
+| v1.1 | 114 / 41 | 0 | 99,8–99,9 | 0,02 | 0,11–0,15 | 69,3–69,6 ms |
+| exp2a | 62 | 4 | 75,9 | 23,6 | 0,40 | 72,5 ms |
+| exp2b | 104 | 2 | 91,7 | 7,9 | 0,58 | 75,0 ms |
+| exp2c | 77 | 12 | 42,9 | 56,6 | 0,57 | 74,1 ms |
+| **P4** | 89 | **0** | **98,7** | **0,19** | 0,42 | 73,5 ms |
+
+**Interpretación.**
+- La recuperación funciona como en el simulador: cada discontinuidad produce un episodio con un
+  reset y sin cascada.
+- La antigüedad de los bloques sigue siendo la de `expressions-2` (0,42). P4 elimina la amplificación
+  de la caída, no su causa inicial: la carga del núcleo 0 durante la reproducción.
+- Es una única sesión. No basta para dar P4 por resuelto.
+- La captura no muestra la eficacia de AEC, VAD ni WakeNet: solo una detección de «Alexa», y el log
+  no distingue la interrupción por voz del final de TTS.
+
+**Incidencia de pila.**
+- `Tmr Svc` mantuvo 240 B libres hasta 367,9 s; el informe de 373,1 s marca 48 B, y así se quedó hasta
+  el final.
+- El ensayo se detuvo por el umbral de 64 B. Hubo conversaciones hasta unos 700 s, antes de que la
+  parada llegara al usuario.
+
+## 11. Análisis de pila de `Tmr Svc` y candidata `ecc8dcb`
+
+**Hechos.**
+- El único callback de usuario que ejecuta `Tmr Svc` es el temporizador `spuc_rx_diag`: 5 s, que
+  llama a `DualMicI2sAudioCodec::LogDiagnostics`. Se buscó en el ELF: `xTimerCreateStatic` solo
+  aparece en el constructor del códec, y no hay `xTimerPendFunctionCall` ni
+  `xEventGroupSetBitsFromISR`.
+- El informe de 370,5 s, el único en la ventana de la caída, fue ordinario: 31 líneas de
+  StreamTrace, MMR, AFE fetch, RX diag y frames. El de 355,5 s tenía más líneas (34) y no bajó el
+  margen. La sonda de afinidad de Opus no se volcó hasta 710 s.
+- En esta build, `LogDiagnostics` es idéntica a la base y a la imagen `f3fd9871`, salvo direcciones.
+  P4 no ejecuta código en `Tmr Svc`.
+
+**Uso de pila evitable** (estático).
+- `LogDiagnostics` tiene un marco de 400 B. Incluye dos estructuras copiadas por valor:
+  `Diagnostics` (unos 100 B) y `AudioIngressDiagnostics` (unos 120 B), más áreas de argumentos para
+  `ESP_LOGI` de hasta 15 argumentos.
+- Bajo ese marco, el camino de log `esp_log` → `vprintf` → `__d_vfprintf` → stdio/VFS/UART se resuelve
+  por punteros. El análisis estático (`tmp/p4/stack_depth.py`) no puede acotarlo con precisión:
+  sobreestima por ramas imposibles e infravalora las llamadas indirectas.
+
+**Inferencias (no demostradas).**
+- La caída de 192 B no se explica por el contenido del volcado. Es compatible con efectos que
+  dependen del momento:
+  - una interrupción que guarda su marco de excepción en la pila de la tarea mientras está en lo
+    más profundo de `vfprintf`;
+  - el volcado de ventanas de registros al desalojar o bloquear dentro del log (lock de log o UART),
+    cerca de la transición de 370,0 s, con otras tareas escribiendo.
+- El high-water mark registra el peor caso visto. Lo más probable es que 48 B no fuera el límite
+  absoluto.
+
+**Riesgos que requieren instrumentación.**
+- Margen de `Tmr Svc` medido por secciones de `LogDiagnostics`.
+- Profundidad real de `vfprintf` y del driver UART.
+- Margen de la imagen anterior `f3fd9871` (nunca medido).
+
+**Candidata `ecc8dcb`.**
+- Solo la variante P4 añade `CONFIG_FREERTOS_TIMER_TASK_STACK_DEPTH=3072`.
+- Unidades: en el puerto Xtensa de IDF v6.0 `StackType_t` es `uint8_t`, así que la cifra son bytes.
+  `vApplicationGetTimerTaskMemory` la reserva con `pvPortMalloc` (RAM interna) una sola vez al
+  arrancar el scheduler.
+- RAM interna +1024 B de heap. Flash y secciones estáticas idénticas.
+- Frente a `fc3d2096`:
+  - en el sdkconfig solo cambia `FREERTOS_TIMER_TASK_STACK_DEPTH` (y su alias);
+  - difieren 4 objetos: `port_common.c`, y descriptores de app y bootloader por la fecha de
+    compilación;
+  - de 10 786 funciones solo difiere `vApplicationGetTimerTaskMemory` (constante 2048 → 3072);
+  - audio, núcleo del sistema y red sin cambios.
+- Suite de host: 451 tests OK (5 skipped).
+- Imagen `6ffc3e0c809a1e7f703fd385a8acb24ff9d7af9eaaa72cf1d782c09bfcccb917` (2 647 616 B), ELF
+  `5eebf07457e5304d9f0b079ba3358883abba295aec9d92cf03d97b24f1501f00`. Manifiesto
+  `tmp/build/candidate-ecc8dcb-SHA256SUMS` (`42e5bb6c…`).
+- Margen esperado: unos 1072 B si el consumo se repite (48 + 1024). No está medido.
+
+**Opción no aplicada: trasladar el diagnóstico pesado a D2K2.**
+- A favor:
+  - `Tmr Svc` es el daemon del kernel y comparte pila con el procesamiento de comandos de
+    temporizadores;
+  - D2K2 tiene 4096 B en PSRAM y 2392 B libres;
+  - el informe dejaría de competir en prioridad 1.
+- En contra:
+  - D2K2 corre en prioridad 0, así que con la CPU saturada los informes se retrasan;
+  - cambia el momento de las líneas que usan todas las herramientas de análisis.
+- Pendiente de autorización; no se ha modificado.
