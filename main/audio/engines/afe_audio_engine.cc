@@ -779,6 +779,8 @@ void AfeAudioEngine::ApplyPendingReset() {
 #endif
 #if CONFIG_SPUC_AFE_RECOVERY_EPISODE
     reset_epochs_.MarkServed(reset_target);  // input staging, ring and credits are all clear
+    audio_ingress::g_recovery.resets_served.store(reset_epochs_.ServedEpoch(),
+                                                  std::memory_order_relaxed);
 #endif
 #if CONFIG_SPUC_AFE_RECOVERY_NOTIFY
     xEventGroupSetBits(event_group_, kIngressWake);
@@ -1267,10 +1269,6 @@ AudioIngressDiagnostics AfeAudioEngine::GetInputDiagnostics() {
         return {};
     portENTER_CRITICAL(&ingress_lock_);
     auto result = ingress_->Snapshot();
-#if CONFIG_SPUC_AFE_RECOVERY_EPISODE
-    result.resets_requested = reset_epochs_.Requested();
-    result.resets_served = reset_epochs_.ServedEpoch();
-#endif
 #if CONFIG_SPUC_AFE_FETCH_CREDITS
     const auto& fetch = fetch_credits_.counters();
     result.fetch_feeds = fetch.feeds;
@@ -1340,9 +1338,6 @@ void AfeAudioEngine::IngressTask() {
         if (gap) {
             portENTER_CRITICAL(&ingress_lock_);
             ++ingress_->diagnostics.discontinuities;
-#if CONFIG_SPUC_AFE_RECOVERY_EPISODE
-            ++ingress_->diagnostics.episodes;
-#endif
             portEXIT_CRITICAL(&ingress_lock_);
             control_generation_.fetch_add(1);
 #if CONFIG_SPUC_AFE_RECOVERY_EPISODE
@@ -1352,6 +1347,9 @@ void AfeAudioEngine::IngressTask() {
             // (expired, purged, timed out) cannot open another one, and the first admitted
             // block starts the new span. ApplyPendingReset() clears the pre-gap staging.
             episode_epoch = reset_epochs_.Request();
+            audio_ingress::g_recovery.episodes.fetch_add(1, std::memory_order_relaxed);
+            audio_ingress::g_recovery.resets_requested.store(episode_epoch,
+                                                             std::memory_order_relaxed);
             episode_open = true;
             episode_start_us = esp_timer_get_time();
             previous = {};
@@ -1373,10 +1371,9 @@ void AfeAudioEngine::IngressTask() {
                 const int64_t now = esp_timer_get_time();
                 const bool stale = now - block.metadata.end_us > kPurgeUs;
                 portENTER_CRITICAL(&ingress_lock_);
-                ingress_->Purge(now, kPurgeUs);
-                if (stale)
-                    ++ingress_->diagnostics.purged;
+                const uint32_t purged = ingress_->Purge(now, kPurgeUs) + (stale ? 1 : 0);
                 portEXIT_CRITICAL(&ingress_lock_);
+                audio_ingress::g_recovery.purged.fetch_add(purged, std::memory_order_relaxed);
                 if (stale)
                     continue;
             }
@@ -1470,11 +1467,8 @@ void AfeAudioEngine::IngressTask() {
 #if CONFIG_SPUC_AFE_RECOVERY_EPISODE && CONFIG_SPUC_AFE_RECOVERY_TIMEOUT_MS > 0
         if (wait_timed_out) {
             // Safe state: no feed. If no episode was open, the next block is a discontinuity
-            // against `previous` and opens one. Reported in the MMR diagnostics line only (no
-            // log from this task).
-            portENTER_CRITICAL(&ingress_lock_);
-            ++ingress_->diagnostics.recovery_timeouts;
-            portEXIT_CRITICAL(&ingress_lock_);
+            // against `previous` and opens one. Counted only (no log from this task).
+            audio_ingress::g_recovery.timeouts.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
 #endif
@@ -1505,12 +1499,7 @@ void AfeAudioEngine::IngressTask() {
                 continue;
             const uint32_t took =
                 uint32_t(std::min<int64_t>(esp_timer_get_time() - episode_start_us, UINT32_MAX));
-            portENTER_CRITICAL(&ingress_lock_);
-            auto& d = ingress_->diagnostics;
-            ++d.recoveries;
-            d.recovery_sum_us += took;
-            d.recovery_max_us = std::max(d.recovery_max_us, took);
-            portEXIT_CRITICAL(&ingress_lock_);
+            audio_ingress::g_recovery.RecordRecovery(took);
             episode_open = false;
         }
 #endif

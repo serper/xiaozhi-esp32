@@ -24,6 +24,9 @@
 #if CONFIG_SPUC_DIAG_OPUS_PLACEMENT
 #include "audio/diag_opus_placement.h"
 #endif
+#if CONFIG_SPUC_AFE_RECOVERY_EPISODE
+#include "audio/afe_recovery_diag.h"
+#endif
 
 namespace diag2k2 {
 namespace {
@@ -44,6 +47,9 @@ Previous previous[kMaxTasks];
 UBaseType_t previous_count = 0;
 uint32_t previous_total = 0;
 bool started = false;
+#if CONFIG_SPUC_AFE_RECOVERY_EPISODE
+UBaseType_t status_count = 0;
+#endif
 
 char line[400];
 size_t pos = 0;
@@ -123,6 +129,9 @@ void PutTagPeak(const char* key, Peak& peak) {
 void PutCpu() {
     uint32_t total = 0;
     UBaseType_t n = uxTaskGetSystemState(statuses, kMaxTasks, &total);
+#if CONFIG_SPUC_AFE_RECOVERY_EPISODE
+    status_count = n;  // the same snapshot also carries each task's stack high-water mark
+#endif
     const uint32_t elapsed = total - previous_total;
     uint32_t watched[kWatchCount] = {};
     uint32_t all = 0;
@@ -159,6 +168,38 @@ void PutCpu() {
     }
     Put(" other=%lu tasks=%lu", UL(uint64_t(all - sum_watched) * 1000 / elapsed), UL(n));
 }
+
+#if CONFIG_SPUC_AFE_RECOVERY_EPISODE
+// P4: cumulative episode-recovery counters (audio/afe_recovery_diag.h) and the stack
+// high-water marks (bytes never used) of the tasks on the recovery and reporting paths, taken
+// from the task snapshot PutCpu() already made (no extra stack scan).
+void PutRecovery() {
+    const auto& r = audio_ingress::g_recovery;
+    const uint32_t rec = r.recoveries.load(std::memory_order_relaxed);
+    Put(" ep=%lu rst=%lu/%lu purged=%lu tmo=%lu rec=%lu rec_max_us=%lu rec_avg_us=%lu",
+        UL(r.episodes.load(std::memory_order_relaxed)),
+        UL(r.resets_served.load(std::memory_order_relaxed)),
+        UL(r.resets_requested.load(std::memory_order_relaxed)),
+        UL(r.purged.load(std::memory_order_relaxed)),
+        UL(r.timeouts.load(std::memory_order_relaxed)), UL(rec),
+        UL(r.recovery_max_us.load(std::memory_order_relaxed)),
+        UL(rec ? r.recovery_sum_us.load(std::memory_order_relaxed) / rec : 0));
+    constexpr Watch kStacks[] = {{"Tmr Svc", "tmr"},   {"afe_ingress", "ing"},
+                                 {"audio_afe", "afe"}, {"audio_input", "in"},
+                                 {"main", "main"},     {"D2K2", "diag"}};
+    Put(" hwm");
+    for (const auto& w : kStacks) {
+        long hwm = -1;
+        for (UBaseType_t i = 0; i < status_count; ++i) {
+            if (strcmp(statuses[i].pcTaskName, w.name) == 0) {
+                hwm = long(statuses[i].usStackHighWaterMark);
+                break;
+            }
+        }
+        Put(" %s=%ld", w.key, hwm);
+    }
+}
+#endif
 
 void Report(int64_t window_start_us) {
     const int64_t now = NowUs();
@@ -238,6 +279,11 @@ void Report(int64_t window_start_us) {
     Begin("cpu");
     PutCpu();
     Flush();
+#if CONFIG_SPUC_AFE_RECOVERY_EPISODE
+    Begin("p4");
+    PutRecovery();
+    Flush();
+#endif
 #if CONFIG_SPUC_DIAG_2K6
     diag2k6::Poll();
     diag2k6::Report(line, sizeof(line));

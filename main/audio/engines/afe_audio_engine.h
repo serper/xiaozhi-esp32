@@ -25,6 +25,7 @@
 #include "audio/afe_fetch_credits.h"
 #endif
 #if CONFIG_SPUC_AFE_RECOVERY_EPISODE
+#include "audio/afe_recovery_diag.h"
 #include "audio/afe_reset_epoch.h"
 #endif
 #endif

@@ -36,6 +36,7 @@ SIGNATURES = [
     "AudioIngressDiagnostics AfeAudioEngine::GetInputDiagnostics()",
     "void AfeAudioEngine::IngressTask()",
     "void AfeAudioEngine::ApplyPendingReset()",
+    "void AfeAudioEngine::UpdateActiveState()",
 ]
 BASE_FLAGS = ["-DCONFIG_SPUC_ASYNC_CAPTURE=1", "-DCONFIG_SPUC_AFE_FETCH_CREDITS=1"]
 E = ["-DCONFIG_SPUC_AFE_RECOVERY_EPISODE=1", "-DCONFIG_SPUC_AFE_RECOVERY_PURGE_MS=0",
@@ -51,7 +52,8 @@ def epwt(purge):
 POLICIES = {"legacy": [], "E": E, "W": W, "EW": E + W, "EPWT40": epwt(40), "EPWT60": epwt(60)}
 FIXED = ("E", "W", "EW", "EPWT40", "EPWT60")
 HAS_CXX = shutil.which("c++") is not None
-INVARIANTS = ("splice_within", "splice_no_reset", "stale_fetch", "credit_no_data", "wait_in_critical")
+INVARIANTS = ("splice_within", "splice_no_reset", "stale_fetch", "credit_no_data", "wait_in_critical",
+              "feed_inactive", "feed_before_session_reset")
 
 
 def compile_cxx(source, out, flags):
@@ -131,7 +133,7 @@ int main() {
     // now = 125 ms: ages 115..5 ms; purge > 40 ms drops sequences 1..8
     assert(q.Purge(125000, 40000) == 8);
     auto d = q.Snapshot();
-    assert(d.purged == 8 && d.expired == 0 && d.depth == 4 && d.dropped == 0);
+    assert(d.expired == 0 && d.depth == 4 && d.dropped == 0);  // purged blocks are not expired
     for (uint32_t n = 9; n <= 12; ++n) { assert(q.Pop(b, 125000)); assert(b.metadata.sequence == n); }
     assert(q.Purge(125000, 40000) == 0);
 }
@@ -260,6 +262,29 @@ class RecoverySimulationTests(unittest.TestCase):
             for p in FIXED:
                 self.assertEqual(r[p]["storm_windows"], 0, (service, p, r[p]))
 
+    def test_afe_deactivation_cancels_a_pending_recovery(self):
+        # UpdateActiveState (EnableVoiceProcessing false/true) while an episode is open: the
+        # reset is pending, audio_afe is stalled (10.0-10.5 s) and then parked while the AFE is
+        # inactive. Nothing may be fed while inactive (feed_inactive) and the re-activated session
+        # must not be fed before a reset served after the re-activation
+        # (feed_before_session_reset): a cancelled recovery confirms nothing for the new session.
+        for off, on in (("10.05", "10.2"), ("10.05", "11.0"), ("10.4", "10.45"), ("12.0", "12.5")):
+            r = self.matrix(duration_s=20, feed_ms=62, jitter_ms=6, lost="1000", afe_stall="10:10.5",
+                            deactivate=off, activate=on)
+            for p, x in r.items():
+                self.assertEqual(x["activations"], 1, (off, on, p, x))
+                self.assertGreater(x["flushed"] + x["rejected"], 0, (off, on, p, x))
+                if p != "legacy":
+                    self.assertEqual(x["storm_windows"], 0, (off, on, p, x))
+                    self.assertGreater(x["fed_frac"], 0.85, (off, on, p, x))
+                    if "rst_req" in x:  # policies with E
+                        self.assertEqual(x["rst_ok"], x["rst_req"], (off, on, p, x))
+        # Repeated toggles during sustained overload (episodes open at every transition).
+        r = self.matrix(duration_s=30, feed_ms=100, deactivate="5,10.01,15,20.3",
+                        activate="5.5,10.02,17,20.31")
+        for p, x in r.items():
+            self.assertEqual(x["activations"], 4, (p, x))
+
     def test_feed_and_fetch_during_session_transitions(self):
         r = self.matrix(duration_s=60, feed_ms=60, ar=0.9, ar_sd_ms=2.6, turns="3:1:48",
                         controls="7.5,20.25,33", seed=4)
@@ -359,7 +384,14 @@ class RecoveryContractTests(unittest.TestCase):
         self.assertRegex(processing, r"ApplyAfeControls\(\);\n#if CONFIG_SPUC_AFE_RECOVERY_NOTIFY\n\s+xEventGroupSetBits\(event_group_, kIngressWake\);")
         # every P4 addition is behind its flag: removing the guarded blocks leaves no P4 symbol
         stripped = re.sub(r"#if CONFIG_SPUC_AFE_RECOVERY_\w+.*?#endif", "", src + HEADER.read_text(), flags=re.S)
-        self.assertNotRegex(stripped, r"reset_epochs_|kIngressWake|Purge\(|recovery_timeouts")
+        self.assertNotRegex(stripped, r"reset_epochs_|kIngressWake|Purge\(|g_recovery")
+        # The P4 counters stay out of AudioIngressDiagnostics and of the existing "Tmr Svc"
+        # reporter (DualMicI2sAudioCodec::LogDiagnostics): its stack use must not grow.
+        self.assertNotIn("AFE_RECOVERY", (ROOT / "main/audio/input_metadata.h").read_text())
+        self.assertNotIn("AFE_RECOVERY", (BOARD / "dual_mic_i2s_audio_codec.cc").read_text())
+        report = (BOARD / "diag_2k2_report.cc").read_text()
+        self.assertIn('Begin("p4");', report)
+        self.assertIn("usStackHighWaterMark", report)
 
 
 if __name__ == "__main__":

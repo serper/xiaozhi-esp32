@@ -33,6 +33,7 @@
 
 #include "audio/afe_fetch_credits.h"
 #if CONFIG_SPUC_AFE_RECOVERY_EPISODE
+#include "audio/afe_recovery_diag.h"
 #include "audio/afe_reset_epoch.h"
 #endif
 #include "audio/mmr_ingress.h"
@@ -100,6 +101,10 @@ static uint64_t g_wait_in_critical = 0;
 static int64_t esp_timer_get_time() { return S.now; }
 static unsigned g_active_bits = 0;
 static unsigned xEventGroupGetBits(void*) { return g_active_bits | S.bits; }
+static void xEventGroupClearBits(void*, unsigned bits) {
+    g_active_bits &= ~bits;
+    S.bits &= ~bits;
+}
 struct WakeFault {
     std::string mode = "none";  // none | lost | late | dup
     int64_t late_us = 30000, dup_period_us = 7000;
@@ -112,7 +117,8 @@ static void xEventGroupSetBits(void*, unsigned bits) {
         bits &= ~kIngressWakeBit;  // delivered late_us later
         F.pending_late_at = std::min(F.pending_late_at, S.now + F.late_us);
     }
-    S.bits |= bits;
+    g_active_bits |= bits & 7u;  // wake-word / voice / kAfeActive
+    S.bits |= bits & ~7u;
 }
 static unsigned xEventGroupWaitBits(void*, unsigned bits, int clear, int, int ticks) {
     // Only the ingress waits on the group in this harness (kIngressWake, P4 W).
@@ -155,7 +161,7 @@ struct Config {
     int64_t burst_a = -1, burst_b = -1, burst_us = 0;
     int64_t speak_us = 0, listen_us = 0, listen_feed_us = 48000;
     std::vector<uint32_t> lost;
-    std::vector<int64_t> session_resets, controls, stops;
+    std::vector<int64_t> session_resets, controls, stops, deactivate, activate;
     std::vector<std::pair<int64_t, int64_t>> afe_stalls;
     uint32_t seq0 = 1;
     uint32_t epoch_seed = 0;
@@ -173,6 +179,11 @@ struct Stats {
     int last_idx = 0;
     uint64_t resets_at_last_feed = 0;
     uint64_t fed_blocks = 0, fed_blocks_ge60 = 0;
+    // UpdateActiveState scenarios: a vendor feed while kAfeActive is clear, or the first feed of
+    // a re-activated session before a reset_buffer() served after the re-activation.
+    uint64_t feed_inactive = 0, feed_before_session_reset = 0, activations = 0;
+    bool awaiting_session_reset = false;
+    uint64_t resets_at_activation = 0;
 } T;
 static std::map<uint32_t, int64_t> g_end;
 static std::mt19937 g_rng;
@@ -217,6 +228,13 @@ struct FakeAfe {
         return 1;
     }
     int feed(void*, const int16_t* in) {
+        if (!(g_active_bits & (1u << 2)))
+            ++T.feed_inactive;
+        if (T.awaiting_session_reset) {
+            if (T.resets == T.resets_at_activation)
+                ++T.feed_before_session_reset;
+            T.awaiting_session_reset = false;
+        }
         for (int f = 0; f < 1024; ++f) {
             uint32_t seq = SeqOf(in + 3 * f);
             int idx = IdxOf(in + 3 * f);
@@ -294,6 +312,7 @@ public:
     AudioIngressDiagnostics GetInputDiagnostics();
     void IngressTask();
     void ApplyPendingReset();
+    void UpdateActiveState();
 
     // audio_afe step (mirrors ProcessingTask; ordering checked by the source contract test)
     void AfeStep() {
@@ -410,6 +429,12 @@ static void Parse(int argc, char** argv) {
                 C.controls.push_back(sec(x));
         } else if (k == "stop") {
             C.stops.push_back(sec(v));
+        } else if (k == "deactivate") {
+            for (auto& x : Split(v, ','))
+                C.deactivate.push_back(sec(x));
+        } else if (k == "activate") {
+            for (auto& x : Split(v, ','))
+                C.activate.push_back(sec(x));
         } else if (k == "afe_stall") {
             for (auto& x : Split(v, ',')) {
                 auto p = Split(x, ':');
@@ -428,6 +453,8 @@ static void Parse(int argc, char** argv) {
         }
     std::sort(C.session_resets.begin(), C.session_resets.end());
     std::sort(C.controls.begin(), C.controls.end());
+    std::sort(C.deactivate.begin(), C.deactivate.end());
+    std::sort(C.activate.begin(), C.activate.end());
     std::sort(C.lost.begin(), C.lost.end());
 }
 
@@ -458,7 +485,7 @@ int main(int argc, char** argv) {
     if (F.mode == "dup")
         next_dup = S.t0 + F.dup_period_us;
     uint32_t seq = C.seq0, n = 0;
-    size_t i_sess = 0, i_ctl = 0, i_stop = 0;
+    size_t i_sess = 0, i_ctl = 0, i_stop = 0, i_off = 0, i_on = 0;
     auto stalled_until = [&](int64_t t) {
         for (auto& [a, b] : C.afe_stalls)
             if (t - S.t0 >= a && t - S.t0 < b)
@@ -470,13 +497,16 @@ int main(int argc, char** argv) {
     };
     RunIngress();
     while (S.now < end && !S.done) {
-        bool work =
-            e->reset_pending_.load() || e->afe_control_dirty_.load() || (S.bits & kFetchWakeBit);
+        // audio_afe only runs while kAfeActive is set (ProcessingTask waits on it)
+        const bool afe_active = g_active_bits & AfeAudioEngine::kAfeActive;
+        bool work = afe_active && (e->reset_pending_.load() || e->afe_control_dirty_.load() ||
+                                   (S.bits & kFetchWakeBit));
         if (work && next_afe == kInf)
             next_afe = S.now + C.service_us;
         int64_t t = std::min({next_capture, next_afe, next_dup, F.pending_late_at,
                               rel(C.session_resets, i_sess), rel(C.controls, i_ctl),
-                              rel(C.stops, i_stop), IngressReady() ? S.now : S.wake_at});
+                              rel(C.stops, i_stop), rel(C.deactivate, i_off), rel(C.activate, i_on),
+                              IngressReady() ? S.now : S.wake_at});
         S.now = std::max(S.now, t);
         if (S.now >= next_capture) {
             if (!std::binary_search(C.lost.begin(), C.lost.end(), n + 1)) {
@@ -496,6 +526,19 @@ int main(int argc, char** argv) {
             e->afe_control_dirty_ = true;
             ++i_ctl;
         }
+        if (S.now >= rel(C.deactivate, i_off)) {  // EnableVoiceProcessing(false), main task
+            xEventGroupClearBits(e, AfeAudioEngine::kVoiceProcessingEnabled);
+            e->UpdateActiveState();
+            ++i_off;
+        }
+        if (S.now >= rel(C.activate, i_on)) {  // EnableVoiceProcessing(true), main task
+            g_active_bits |= AfeAudioEngine::kVoiceProcessingEnabled;
+            e->UpdateActiveState();
+            T.awaiting_session_reset = true;
+            T.resets_at_activation = T.resets;
+            ++T.activations;
+            ++i_on;
+        }
         if (S.now >= rel(C.stops, i_stop)) {
             e->ingress_stop_ = true;
             T.stop_requested = S.now;
@@ -509,7 +552,9 @@ int main(int argc, char** argv) {
             S.bits |= kIngressWakeBit;
             F.pending_late_at = kInf;
         }
-        if (S.now >= next_afe) {
+        if (S.now >= next_afe && !(g_active_bits & AfeAudioEngine::kAfeActive)) {
+            next_afe = kInf;  // ProcessingTask is parked in xEventGroupWaitBits(kAfeActive)
+        } else if (S.now >= next_afe) {
             int64_t until = stalled_until(S.now);
             if (until >= 0) {
                 next_afe = until;
@@ -574,7 +619,8 @@ int main(int argc, char** argv) {
         "windows\":%d,"
         "\"episodes_1s\":%d,\"max_nofeed_ms\":%lld,\"splice_within\":%llu,\"splice_no_reset\":%llu,"
         "\"stale_fetch\":%llu,\"credit_no_data\":%llu,\"wait_in_critical\":%llu,\"rbusy\":%llu,"
-        "\"controls_applied\":%llu,\"stop_latency_ms\":%lld,\"exited_in_run\":%d,\"high_water\":%u",
+        "\"controls_applied\":%llu,\"stop_latency_ms\":%lld,\"exited_in_run\":%d,\"high_water\":%u,"
+        "\"feed_inactive\":%llu,\"feed_before_session_reset\":%llu,\"activations\":%llu",
         (unsigned long long)T.captured, T.captured ? T.fed_frames / 160.0 / T.captured : 0.0,
         T.fed_blocks ? double(T.fed_blocks_ge60) / T.fed_blocks : 0.0, (unsigned long long)T.feeds,
         (unsigned long long)T.resets, d.expired, d.dropped, d.rejected, d.flushed,
@@ -583,14 +629,17 @@ int main(int argc, char** argv) {
         (unsigned long long)T.stale_fetch, (unsigned long long)T.credit_no_data,
         (unsigned long long)g_wait_in_critical, (unsigned long long)T.rbusy,
         (unsigned long long)T.controls_applied, (long long)(T.stop_latency / 1000),
-        exited_in_run ? 1 : 0, d.high_water);
+        exited_in_run ? 1 : 0, d.high_water, (unsigned long long)T.feed_inactive,
+        (unsigned long long)T.feed_before_session_reset, (unsigned long long)T.activations);
 #if CONFIG_SPUC_AFE_RECOVERY_EPISODE
+    const auto& g = audio_ingress::g_recovery;
+    const uint32_t rec = g.recoveries.load();
     std::printf(
         ",\"p4_episodes\":%u,\"purged\":%u,\"recovery_timeouts\":%u,\"rst_req\":%u,\"rst_ok\":%u,"
         "\"recoveries\":%u,\"recovery_max_ms\":%.1f,\"recovery_avg_ms\":%.2f",
-        d.episodes, d.purged, d.recovery_timeouts, d.resets_requested, d.resets_served,
-        d.recoveries, d.recovery_max_us / 1000.0,
-        d.recoveries ? d.recovery_sum_us / 1000.0 / d.recoveries : 0.0);
+        unsigned(g.episodes.load()), unsigned(g.purged.load()), unsigned(g.timeouts.load()),
+        unsigned(g.resets_requested.load()), unsigned(g.resets_served.load()), unsigned(rec),
+        g.recovery_max_us.load() / 1000.0, rec ? g.recovery_sum_us.load() / 1000.0 / rec : 0.0);
 #endif
     std::printf("}\n");
     delete e;
