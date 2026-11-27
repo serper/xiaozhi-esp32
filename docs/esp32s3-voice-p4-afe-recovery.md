@@ -1,11 +1,12 @@
 # SPuC Voice — P4: recuperación experimental de la AFE
 
 **Estado.** Candidata experimental, validada solo offline. No instalada ni probada en hardware.
+La candidata vigente es la revisada en §9 (`f23ca9c`, `fc3d2096…`); `a159c941…` queda retirada.
 
 **Rama y base.**
 - Rama `dev/spuc-p4-afe-recovery`, creada desde `2fbc26c`. Es la base de la imagen `expressions-2`
   instalada (`f3fd9871…`): el firmware es idéntico a `b963a3c`.
-- Commit de código: `b097ea7`.
+- Commits de código: `b097ea7` y la revisión previa a la instalación `f23ca9c` (§9).
 
 **Alcance.**
 - Solo el camino de recuperación de la ingesta de la AFE (`afe_ingress` ↔ `audio_afe`).
@@ -42,13 +43,15 @@ el código de la política original es el mismo; se comprueba con un diff de fun
   `expressions-2`, así que mantiene el mismo `BOARD_NAME` que la imagen instalada.
 
 **Diagnóstico.**
-- Una línea `AFE recovery:` cada 5 s, emitida por `Tmr Svc` desde el informe existente, con
-  contadores acumulados:
+- Desde `f23ca9c`, una línea `D2K2: p4` cada 5 s, emitida por el reportero 2K.2 (prioridad 0,
+  pila en PSRAM), con contadores acumulados en atómicos sin lock (`audio/afe_recovery_diag.h`):
   - episodios;
-  - resets pedidos y confirmados;
+  - resets confirmados/pedidos (`rst=ok/req`);
   - bloques purgados;
   - timeouts;
-  - recuperaciones, y su tiempo máximo y medio hasta el primer bloque admitido.
+  - recuperaciones, y su tiempo máximo y medio hasta el primer bloque admitido;
+  - margen de pila (`hwm`, bytes nunca usados) de `Tmr Svc`, `afe_ingress`, `audio_afe`,
+    `audio_input`, `main` y `D2K2`, tomado de la instantánea de tareas que el reportero ya hace.
 - `afe_ingress` no escribe en el log. No se registra PCM.
 
 ## 3. Invariantes y contrato real de ESP-SR
@@ -80,8 +83,8 @@ el código de la política original es el mismo; se comprueba con un diff de fun
 ## 5. Validación offline
 
 **Suite de host.**
-- 450 tests, OK (5 skipped, los mismos que en la base).
-- 17 tests nuevos en `scripts/tests/test_afe_recovery.py`.
+- 451 tests, OK (5 skipped, los mismos que en la base).
+- 18 tests nuevos en `scripts/tests/test_afe_recovery.py` (uno añadido en §9).
 - Diez tests existentes que fijan listas de variantes se amplían para incluir la variante P4; su
   semántica no cambia.
 
@@ -137,8 +140,9 @@ opciones de release:
 
 | Imagen | bin | ELF |
 |---|---|---|
-| Base (P4 desactivado) | `59f2a7a0…` (2 646 352 B) | `9ccef7c0…` |
-| Candidata P4 | `a159c941…` (2 647 568 B) | `20823c2d…` |
+| Base (P4 desactivado), `f23ca9c` | `896d6925…` (2 646 352 B) | `ff5cc37e…` |
+| Candidata P4, `f23ca9c` | `fc3d2096…` (2 647 616 B) | `4f873fda…` |
+| Candidata retirada, `b097ea7` | `a159c941…` (2 647 568 B) | `20823c2d…` |
 
 **Base frente a la instalada (`exp2c`, ELF `9935907c…`).**
 - 10 785 funciones comparadas.
@@ -154,16 +158,17 @@ opciones de release:
   enlazan desde los mismos `.a`.
 - Renderer, SPI, LVGL, Opus, I²S y protocolos sin cambios de código.
 
-**Recursos.**
+**Recursos** (candidata `f23ca9c` frente a su base).
 
 | Recurso | Cambio |
 |---|---|
-| Flash | +1216 B (`.flash.text` +1056, `.flash.rodata` +160) |
-| IRAM, DRAM | 0 |
+| Flash | +1264 B (`.flash.text` +1140, `.flash.rodata` +128) |
+| IRAM, DRAM data | 0 |
+| DRAM bss | +32 B (`audio_ingress::g_recovery`) |
 | Heap | +8 B en `AfeAudioEngine` |
-| `AudioIngressDiagnostics` | +36 B |
 | Pila de `afe_ingress` (4096 B, PSRAM) | marco +16 B (1104 B) |
-| Pila de `Tmr Svc` (2048 B, `LogDiagnostics`) | marco +64 B (464 B) |
+| Pila de `Tmr Svc` (`LogDiagnostics`) | sin cambios: `LogDiagnostics` y `AudioIngressDiagnostics` idénticos a la base |
+| Pila de `D2K2` (4096 B, PSRAM) | marco de `Report` sin cambios (160 B); `PutRecovery` añade un nivel pequeño |
 | CPU sin episodio | unas pocas cargas atómicas y una comparación por bloque |
 | CPU con episodio | un reset por episodio en lugar de uno por tick |
 
@@ -179,7 +184,8 @@ opciones de release:
 - **T con controles lentos.** Si `ApplyAfeControls` tardase más de 100 ms, se descartaría un bloque
   y se abriría un episodio con un reset que la política original no haría. `ctl` medido en campo:
   unos 15 µs.
-- **Pila de `Tmr Svc`.** +64 B sin medir su margen. El canario de FreeRTOS está activo.
+- **Pila de `Tmr Svc`.** P4 ya no la usa (§9). Su margen en la base no está medido; en una captura
+  2K.6 era de 16 B. Riesgo previo, independiente de P4; `D2K2: p4` lo medirá en el ensayo.
 
 **Diferencias entre simulador y hardware.**
 - Coste del feed sintético.
@@ -192,7 +198,7 @@ opciones de release:
 ## 8. Propuesta de ensayo físico (no autorizado todavía)
 
 **Instalación.**
-- Una sola escritura de `a159c941…` con verificación por lectura, igual que en instalaciones
+- Una sola escritura de `fc3d2096…` con verificación por lectura, igual que en instalaciones
   anteriores.
 - Captura UART de 30 min.
 
@@ -207,7 +213,7 @@ opciones de release:
 - Bloques/s que llegan a la AFE.
 - Mayor intervalo sin feed.
 - Antigüedad ≥ 60 ms.
-- Línea `AFE recovery` (`rst_ok == rst_req`, `timeouts`, `rec_max_us`).
+- Línea `D2K2: p4` (`rst=ok/req` iguales, `tmo`, `rec_max_us`, márgenes de pila).
 - Opus, I²S, red, SRAM y CPU.
 
 **Criterios de aceptación.**
@@ -223,3 +229,43 @@ opciones de release:
 - tormentas;
 - `rst_ok < rst_req` sostenido;
 - timeouts sin explicación.
+
+## 9. Revisión previa a la instalación (`f23ca9c`)
+
+**A1 — `UpdateActiveState`, cambios de sesión y épocas pendientes.** Sin problemas.
+- `UpdateActiveState` llama siempre primero a `ResetInputSession`: cambia la generación de la cola,
+  vacía la cola y marca un reset pendiente. El bloque retenido deja de ser actual y se rechaza; no se
+  alimenta.
+- Con la AFE inactiva, `audio_afe` espera `kAfeActive` y no confirma nada. `Feed()` no encola, y la
+  ingesta, con T, descarta lo retenido y se duerme.
+- Al reactivar, la época pendiente se confirma con el reset de la reactivación. Ese reset es
+  posterior a la petición y a la desactivación, y vacía buffer de entrada, ring y créditos. Ningún
+  bloque de la sesión nueva se alimenta antes.
+- La carrera teórica entre `Reset()` de la cola y `reset_pending_ = true` en `ResetInputSession` es
+  la misma de la política original. En el dispositivo no se da: `main` (prioridad 10, núcleo 0) no
+  puede ser desalojado por `afe_ingress` (prioridad 3, núcleo 0).
+- Nuevo test `test_afe_deactivation_cancels_a_pending_recovery`, con el `UpdateActiveState` de
+  producción en el arnés. Invariantes nuevos en todas las políticas: ningún feed con la AFE inactiva,
+  y ningún feed de la sesión reactivada antes de un reset servido tras la reactivación.
+
+**A2 — `Tmr Svc`. Problema encontrado y corregido.**
+- En `b097ea7` los contadores P4 iban en `AudioIngressDiagnostics`, que `LogDiagnostics` copia en la
+  pila de `Tmr Svc` (2048 B). Su marco crecía 64 B.
+- La única medida disponible del margen de esa pila (captura 2K.6, `d2k6_session_opens.log`) es
+  `hwm=16` B. Esa build tenía ganchos de planificador que también usan esa pila, así que la cifra no
+  es directamente aplicable, pero no permite asegurar margen.
+- Corrección: contadores en atómicos aparte, impresos por el reportero 2K.2.
+  `AudioIngressDiagnostics`, `GetInputDiagnostics` y `LogDiagnostics` vuelven a ser los de la base
+  (diff de funciones del ELF).
+- No hay operaciones bloqueantes nuevas: los avisos `xEventGroupSetBits` salen de tareas, nunca de
+  ISR, y `afe_ingress` no escribe en el log.
+
+**Comparación de la candidata revisada.**
+- Base de `f23ca9c` frente a la instalada (`exp2c`): solo difiere `EncodeWakeWordData`, por los
+  números de línea de dos `assert`.
+- Candidata frente a base: difieren `AfeAudioEngine::{IngressTask, ApplyPendingReset,
+  ProcessingTask, ResetInputSession, constructor/destructor}`, `AudioService::Initialize` (tamaño del
+  objeto) y `diag2k2::Report`; el resto del diff son direcciones de enlazado.
+
+**Consecuencia.** La candidata autorizada (`b097ea7`, `a159c941…`) se retira y no se instala. La
+nueva (`f23ca9c`, `fc3d2096…`) necesita autorización explícita.

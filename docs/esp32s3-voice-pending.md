@@ -112,6 +112,7 @@ f3fd9871). Herramientas: `tmp/tools/p4_bursts.py` y `p4_onsets.py`, fuera de Git
     SE, VAD ni WakeNet.
 - **Fase B, candidata experimental (abierta, sin instalar).**
   - Rama `dev/spuc-p4-afe-recovery`, variante `spuc-s3-n16r8-dualmic-st7789-expressions-2-p4`.
+  - Candidata vigente `f23ca9c` / `fc3d2096…`, tras la revisión previa a la instalación.
   - Opciones Kconfig desactivadas por defecto: E, W, P (60 ms) y T (100 ms).
   - Detalle y resultados en `docs/esp32s3-voice-p4-afe-recovery.md`.
   - Pendiente: validación física autorizada y controlada.
