@@ -1418,11 +1418,13 @@ config SPUC_BARGEIN_DIAG
         Observational only, off by default. Records 100 ms energies of both microphones and of
         the AEC reference, the energy of every uplink frame, local VAD transitions, tts/stt/
         abort/state/volume/P4 events with their esp_timer timestamps, and the playback context
-        at each tts stop. Once per report the 2K.2 task (priority 0) estimates the delay between
-        the reference and mic1 by cross-correlation and prints, for each tts stop / stt, the
-        energies of the previous 3 s. No PCM, encoded audio or text is stored. AEC, VAD,
-        WakeNet, the uplink and the playback path are unchanged; the producers only add
-        lock-free ring writes (about 24 KB in PSRAM).
+        at each tts stop. While Speaking, the 2K.2 task (priority 0) estimates the delay between
+        the reference and mic1 by cross-correlation on a snapshot armed on playback, and prints,
+        for each tts stop / stt, the energies and the local VAD of the previous 3 s. Per window
+        it also prints the VAD aggregate, the window length and, for both microphones, the
+        total RMS, the mean (DC) and the RMS without DC. No PCM, encoded audio or text is
+        stored. AEC, VAD, WakeNet, the uplink and the playback path are unchanged; the
+        producers only add lock-free ring writes (about 38 KB in PSRAM).
 
 config SPUC_BARGEIN_DIAG_MIN_LAG
     int "SPuC barge-in diag: most negative correlation lag (samples at 16 kHz)"
@@ -1440,6 +1442,33 @@ config SPUC_BARGEIN_DIAG_MAX_LAG
         Window 1024 samples; window + |min| + max must not exceed 2048 (the snapshot length),
         which the ranges guarantee. A peak at either end is flagged as edge (not valid) so the
         range can be widened.
+
+config SPUC_BARGEIN_DIAG_GUARD
+    int "SPuC barge-in diag: samples around the peak excluded from the second-peak search"
+    depends on SPUC_BARGEIN_DIAG
+    range 4 96
+    default 48
+    help
+        Ambiguity test: an estimate is ambiguous when the best correlation at least this many
+        samples away from the peak reaches 0.8 x the peak. Revision 1 used 8, which falls
+        inside the correlation main lobe of speech; 48 (3 ms) was validated offline.
+
+config SPUC_BARGEIN_DIAG_PREEMPHASIS
+    bool "SPuC barge-in diag: pre-emphasize (0.95) both signals before the correlation"
+    depends on SPUC_BARGEIN_DIAG
+    default y
+    help
+        Applied to copies in the reporter only (never to the PCM of the AFE or the uplink).
+        Energies and thresholds stay on the raw signals.
+
+config SPUC_BARGEIN_DIAG_REPORTER_CORE1
+    bool "SPuC barge-in diag (evaluation): pin the 2K.2 reporter task to core 1"
+    depends on SPUC_BARGEIN_DIAG
+    default n
+    help
+        Off: the reporter stays unpinned (as before). On: same priority 0, pinned to core 1.
+        The bi-xc line prints the core at the start and end of every estimate, so both
+        placements can be compared physically; neither is assumed to be better.
 
 config SPUC_MAIN_LVGL_NONBLOCKING
     bool "SPuC 2K.3: main task never waits long for the LVGL lock"

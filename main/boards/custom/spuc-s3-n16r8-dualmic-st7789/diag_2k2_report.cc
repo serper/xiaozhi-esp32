@@ -30,9 +30,11 @@
 #if CONFIG_SPUC_BARGEIN_DIAG
 #include <esp_timer.h>
 
+#include <cmath>
 #include <new>
 
 #include "audio/bargein_diag.h"
+#include "device_state.h"
 #endif
 
 namespace diag2k2 {
@@ -214,13 +216,26 @@ void PutRecovery() {
 namespace bi {
 constexpr size_t kSnapBins = 30;  // 3 s before a tts stop / stt, 100 ms bins
 constexpr int64_t kBinUs = 100000;
-constexpr size_t kMaxEventsPerReport = 48;  // the rest stays in the ring for the next report
+constexpr size_t kMaxEventsPerReport = 48;  // printed; the rest stays in the ring
+constexpr size_t kMaxEventsScanned = bargein::EventRing::kCapacity;  // incl. aggregated VAD
+// Snapshot policy: requested only while Speaking, armed on a reference block of at least
+// -40 dBFS; the estimate is skipped (not queued) when the report itself is late.
+constexpr int kArmDb10 = -400;
+constexpr uint32_t kLateSkipMs = kPeriodMs / 2;
 uint32_t frames_seen = 0, uplink_seen = 0, events_seen = 0, event_cursor = 0;
 uint32_t events_lost = 0, events_pending = 0, snap_lost = 0, xcorr_runs = 0;
+uint32_t xc_gated = 0, xc_late = 0, xc_requests = 0, xc_cancels = 0;
+uint32_t arm_mean_square = 0;
+int last_state = -1;  // from kState events, in ring order
+bargein::VadAccumulator vad;
 bargein::DelayConfig delay_config() {
     bargein::DelayConfig c;
     c.min_lag = CONFIG_SPUC_BARGEIN_DIAG_MIN_LAG;
     c.max_lag = CONFIG_SPUC_BARGEIN_DIAG_MAX_LAG;
+    c.guard = CONFIG_SPUC_BARGEIN_DIAG_GUARD;
+#if CONFIG_SPUC_BARGEIN_DIAG_PREEMPHASIS
+    c.preemphasis_q15 = 31130;  // 0.95
+#endif
     return c;
 }
 uint32_t TakeMax(std::atomic<uint32_t>& a) { return a.exchange(0, std::memory_order_relaxed); }
@@ -244,8 +259,9 @@ void PutBins(const char* ch, int64_t t_event, const bargein::Bins& b) {
     Flush();
 }
 
-// One channel at a time (extract, print, discard) to keep the reporter's stack small.
-void Snapshot(bargein::Buffers& b, int64_t t) {
+// One channel at a time (extract, print, discard) to keep the reporter's stack small. Not
+// inlined: its frame is only on the stack along the (rare) snapshot path.
+__attribute__((noinline)) void Snapshot(bargein::Buffers& b, int64_t t) {
     auto ft = [](const bargein::FrameRing::Record& r) { return bargein::Join(r[0], r[1]); };
     auto ut = [](const bargein::UplinkRing::Record& r) { return bargein::Join(r[0], r[1]); };
     static constexpr struct {
@@ -280,12 +296,17 @@ void Snapshot(bargein::Buffers& b, int64_t t) {
                   : gp.mean_square[i]     ? 'm'
                                           : '.');
     Flush();
+    // local VAD per bin ('1' on, '0' off, '?' no VAD event left in the ring before the bin)
+    const auto vt = bargein::ExtractVad(b.events, t, kSnapBins, kBinUs);
+    Begin("bi-snap");
+    Put(" t=%lld ch=vad v=%s", (long long)t, vt.v.data());
+    Flush();
 }
 
-void Events(bargein::Buffers& b) {
+__attribute__((noinline)) void Events(bargein::Buffers& b) {
     const uint32_t head = b.events.Head();
-    size_t printed = 0;
-    while (event_cursor != head && printed < kMaxEventsPerReport) {
+    size_t printed = 0, scanned = 0;
+    while (event_cursor != head && printed < kMaxEventsPerReport && scanned < kMaxEventsScanned) {
         if (head - event_cursor > bargein::EventRing::kCapacity) {
             events_lost += head - event_cursor - uint32_t(bargein::EventRing::kCapacity);
             event_cursor = head - uint32_t(bargein::EventRing::kCapacity);
@@ -298,11 +319,18 @@ void Events(bargein::Buffers& b) {
             break;
         }
         ++event_cursor;
+        ++scanned;
         if (got == bargein::EventRing::Got::Lost) {
             ++events_lost;
             continue;
         }
         const auto e = bargein::UnpackEvent(r);
+        if (e.kind == bargein::kVad) {  // aggregated per window; detail only in bi-snap
+            vad.OnEvent(e.t_us, e.aux16 != 0);
+            continue;
+        }
+        if (e.kind == bargein::kState)
+            last_state = e.aux16;
         Begin("bi-ev");
         Put(" t=%lld k=%u a=%u b=%lu", (long long)e.t_us, unsigned(e.kind), unsigned(e.aux16),
             UL(e.aux32));
@@ -313,13 +341,22 @@ void Events(bargein::Buffers& b) {
     }
 }
 
+void PutMic(const char* key, const bargein::MicStats& s, int c) {
+    // rms/dc/ac/acmin: total, mean in tenths of LSB, without DC, quietest 100 ms without DC
+    Put(" %s=%d/%ld/%d/%d", key, bargein::DbFs10d(s.ms[c]), long(std::lround(s.mean[c] * 10)),
+        bargein::DbFs10d(s.ac[c]), bargein::DbFs10d(s.ac_min[c]));
+}
+
 void Report(int64_t window_start_us) {
     auto* b = bargein::g_buffers.load(std::memory_order_acquire);
     if (b == nullptr)
         return;
     const int64_t start = esp_timer_get_time();
+    const uint32_t win_ms = uint32_t((start - window_start_us) / 1000);
+    const uint32_t late_ms = win_ms > kPeriodMs ? win_ms - kPeriodMs : 0;
     auto& g = bargein::g_counters;
     const uint32_t fh = b->frames.Head(), uh = b->uplink.Head(), eh = b->events.Head();
+    Events(*b);  // first: feeds the VAD aggregate and the state used by the snapshot policy
     auto ft = [](const bargein::FrameRing::Record& r) { return bargein::Join(r[0], r[1]); };
     auto ut = [](const bargein::UplinkRing::Record& r) { return bargein::Join(r[0], r[1]); };
     const long m1 = WindowDb10(b->frames, window_start_us, start, ft,
@@ -332,36 +369,65 @@ void Report(int64_t window_start_us) {
     const uint32_t bs = g.block_hook_sum_us.exchange(0, std::memory_order_relaxed);
     const uint32_t un = g.uplink_hook_n.exchange(0, std::memory_order_relaxed);
     const uint32_t us = g.uplink_hook_sum_us.exchange(0, std::memory_order_relaxed);
+    uint32_t vad_rises = 0, vad_on_ms = 0;
+    vad.Take(start, vad_rises, vad_on_ms);
     Begin("bi");
-    Put(" fr=%lu up=%lu ev=%lu lost=%lu/%lu pend=%lu nr=%lu rx=%lu", UL(fh - frames_seen),
-        UL(uh - uplink_seen), UL(eh - events_seen), UL(events_lost), UL(snap_lost),
-        UL(events_pending), UL(g.not_ready.load(std::memory_order_relaxed)),
-        UL(g.audio_rx.load(std::memory_order_relaxed)));
+    Put(" fr=%lu up=%lu ev=%lu lost=%lu/%lu pend=%lu nr=%lu rx=%lu win=%lu late=%lu",
+        UL(fh - frames_seen), UL(uh - uplink_seen), UL(eh - events_seen), UL(events_lost),
+        UL(snap_lost), UL(events_pending), UL(g.not_ready.load(std::memory_order_relaxed)),
+        UL(g.audio_rx.load(std::memory_order_relaxed)), UL(win_ms), UL(late_ms));
     Put(" db10 m1=%ld rf=%ld up=%ld", m1, rf, ul);
+    Put(" vad=%lu/%lu/%d st=%d", UL(vad_rises), UL(vad_on_ms), vad.on() ? 1 : 0, last_state);
     Put(" hook_us blk=%lu/%lu upl=%lu/%lu", UL(TakeMax(g.block_hook_max_us)), UL(bn ? bs / bn : 0),
         UL(TakeMax(g.uplink_hook_max_us)), UL(un ? us / un : 0));
+    Flush();
     frames_seen = fh;
     uplink_seen = uh;
     events_seen = eh;
-    // One delay estimate per report, on the snapshot requested by the previous one.
+
+    const auto mic = bargein::ExtractMicStats(b->frames, window_start_us, start);
+    Begin("bi-mic");
+    Put(" frames=%lu", UL(mic.frames));
+    PutMic("m1", mic, 0);
+    PutMic("m2", mic, 1);
+    Flush();
+
+    // One delay estimate per report at most, on the snapshot requested earlier. Skipped (not
+    // queued) when this report is late; the request is renewed only while Speaking.
+    Begin("bi-xc");
     if (b->snapshot.Ready()) {
-        const int64_t x0 = esp_timer_get_time();
-        const auto d =
-            bargein::EstimateDelay(b->snapshot.ref(), b->snapshot.mic(), bargein::kSnapshotLength,
-                                   delay_config(), b->correlation.data(), b->correlation.size());
-        const int64_t snap_end = b->snapshot.end_us();
-        b->snapshot.Release();
-        ++xcorr_runs;
-        Put(" xc t=%lld lag=%d pk=%d 2nd=%d@%d rf=%d mic=%d fl=%lu us=%lu rs=%lu",
-            (long long)snap_end, d.lag, int(d.peak * 1000), int(d.second * 1000), d.second_lag,
-            d.ref_db10, d.mic_db10, UL(d.flags), UL(esp_timer_get_time() - x0),
-            UL(b->snapshot.restarts()));
+        if (late_ms > kLateSkipMs) {
+            b->snapshot.Release();
+            ++xc_late;
+            Put(" xc=late");
+        } else {
+            const int core0 = int(xPortGetCoreID());
+            const int64_t x0 = esp_timer_get_time();
+            const auto d = bargein::EstimateDelay(
+                b->snapshot.ref(), b->snapshot.mic(), bargein::kSnapshotLength, delay_config(),
+                b->correlation.data(), b->correlation.size(), b->work.data(), b->work.size());
+            const uint32_t took = uint32_t(esp_timer_get_time() - x0);
+            const int64_t snap_end = b->snapshot.end_us();
+            b->snapshot.Release();
+            if (d.flags & bargein::DelayEstimate::kSkipped)
+                ++xc_gated;
+            else
+                ++xcorr_runs;
+            Put(" xc t=%lld lag=%d pk=%d 2nd=%d@%d rf=%d mic=%d fl=%lu us=%lu core=%d%d",
+                (long long)snap_end, d.lag, int(d.peak * 1000), int(d.second * 1000), d.second_lag,
+                d.ref_db10, d.mic_db10, UL(d.flags), UL(took), core0, int(xPortGetCoreID()));
+        }
     } else {
         Put(" xc=-");
     }
-    b->snapshot.Request();
+    if (last_state == kDeviceStateSpeaking) {
+        xc_requests += b->snapshot.Request(arm_mean_square) ? 1 : 0;
+    } else if (b->snapshot.Cancel()) {
+        ++xc_cancels;
+    }
+    Put(" n=%lu gated=%lu late=%lu req=%lu cancel=%lu rs=%lu", UL(xcorr_runs), UL(xc_gated),
+        UL(xc_late), UL(xc_requests), UL(xc_cancels), UL(b->snapshot.restarts()));
     Flush();
-    Events(*b);
     Begin("bi-cost");
     Put(" report_us=%lu", UL(esp_timer_get_time() - start));
     Flush();
@@ -376,10 +442,14 @@ void Start() {
                  unsigned(sizeof(bargein::Buffers)));
         return;
     }
+    arm_mean_square = bargein::MeanSquareAtDb10(kArmDb10);
     bargein::g_buffers.store(new (mem) bargein::Buffers(), std::memory_order_release);
-    ESP_LOGI(kTag, "bargein diag: %u B in PSRAM, lags %d..%d, window %u",
-             unsigned(sizeof(bargein::Buffers)), CONFIG_SPUC_BARGEIN_DIAG_MIN_LAG,
-             CONFIG_SPUC_BARGEIN_DIAG_MAX_LAG, unsigned(delay_config().window));
+    const auto c = delay_config();
+    ESP_LOGI(kTag,
+             "bargein diag r2: %u B in PSRAM, lags %d..%d, window %u, guard %d, preemphasis "
+             "q15=%d, arm %d dB10, late skip %lu ms",
+             unsigned(sizeof(bargein::Buffers)), c.min_lag, c.max_lag, unsigned(c.window), c.guard,
+             c.preemphasis_q15, kArmDb10, UL(kLateSkipMs));
 }
 }  // namespace bi
 #endif
@@ -542,8 +612,14 @@ void StartReporter() {
 #if CONFIG_SPUC_BARGEIN_DIAG
     bi::Start();  // before the reporter and before any producer sees the buffers
 #endif
+#if CONFIG_SPUC_BARGEIN_DIAG_REPORTER_CORE1
+    // Evaluation option (default off): same priority 0, pinned to core 1.
+    started = xTaskCreateStaticPinnedToCore(ReporterTask, "D2K2", kStackBytes, nullptr, 0,
+                                            reporter_stack, &reporter_tcb, 1) != nullptr;
+#else
     started = xTaskCreateStatic(ReporterTask, "D2K2", kStackBytes, nullptr, 0, reporter_stack,
                                 &reporter_tcb) != nullptr;
+#endif
     if (!started)
         ESP_LOGE(kTag, "diag reporter not started");
 }

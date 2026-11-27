@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <memory>
 #include <random>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -345,6 +346,207 @@ static void TestStopContext() {
     std::printf("context: ok\n");
 }
 
+// ---------------------------------------------------------------- revision 2
+static void TestMicStats() {
+    // frame k: mic1 = DC 100 + square +-1000 (k even) / +-10 (k odd); mic2 = -50 constant
+    FrameRing ring;
+    FrameAggregator agg;
+    std::vector<int16_t> mics(320), ref(160, 0);
+    for (int k = 0; k < 4; ++k) {
+        const int a = k % 2 ? 10 : 1000;
+        for (int i = 0; i < 160; ++i) {
+            mics[2 * i] = int16_t(100 + (i % 2 ? a : -a));
+            mics[2 * i + 1] = -50;
+        }
+        for (int b = 0; b < 10; ++b)
+            agg.AddBlock(mics.data(), ref.data(), 160, 100000 * k + 10000 * (b + 1), true, 0, ring);
+    }
+    FrameRing::Record r;
+    assert(ring.Head() == 4 && ring.Read(0, r) == FrameRing::Got::Ok);
+    const Frame f0 = UnpackFrame(r);
+    assert(f0.sum1 == 1600 * 100 && f0.sum2 == -1600 * 50);
+    const auto s = ExtractMicStats(ring, 0, 1000000);
+    assert(s.frames == 4 && s.lost == 0);
+    assert(std::fabs(s.mean[0] - 100) < 1e-9 && std::fabs(s.mean[1] + 50) < 1e-9);
+    // AC = average of the per-frame variances: (1000^2 + 10^2) / 2
+    assert(std::fabs(s.ac[0] - (1000000.0 + 100.0) / 2) < 2);
+    assert(std::fabs(s.ac_min[0] - 100.0) < 2);  // quietest frame
+    assert(s.ac[1] < 1 && std::fabs(s.ms[1] - 2500) < 1);
+    assert(DbFs10d(s.ms[1]) == DbFs10(2500u));
+    // window bounds: only the frames ending in [from, to)
+    const auto w = ExtractMicStats(ring, 150000, 310000);
+    assert(w.frames == 2);
+    // level conversion round trip
+    for (int db10 : {-800, -600, -450, -400, -200, 0})
+        assert(std::abs(DbFs10(MeanSquareAtDb10(db10)) - db10) <= 1);
+    std::printf("mic stats: ok\n");
+}
+
+static void TestPreEmphasisAndGate() {
+    std::vector<int16_t> in{1000, 1000, 1000, -32768, 32767, 0}, out(in.size());
+    PreEmphasis(in.data(), out.data(), in.size(), 31130);
+    assert(out[0] == 1000 && out[1] == 50 && out[2] == 50);  // DC removed after the first sample
+    assert(out[3] == -32768 && out[4] == 32767);             // saturated, never wrapped
+    std::vector<float> scratch(kMaxLags);
+    std::vector<int16_t> work(2 * kSnapshotLength);
+    DelayConfig c;
+    c.preemphasis_q15 = 31130;
+    const auto ref = Noise(kSnapshotLength, 11, 8000);
+    const auto mic = Delayed(ref, 25, 12, 300);
+    // pre-emphasis requires the work buffer
+    auto e = EstimateDelay(ref.data(), mic.data(), ref.size(), c, scratch.data(), scratch.size());
+    assert(e.flags == DelayEstimate::kBadArgs);
+    e = EstimateDelay(ref.data(), mic.data(), ref.size(), c, scratch.data(), scratch.size(),
+                      work.data(), work.size());
+    assert(e.lag == 25 && (e.flags & DelayEstimate::kValid));
+    // quiet reference: gated before the lag loop, no edge artifact
+    std::vector<int16_t> quiet(kSnapshotLength, 3);
+    e = EstimateDelay(quiet.data(), mic.data(), ref.size(), c, scratch.data(), scratch.size(),
+                      work.data(), work.size());
+    assert(e.flags == (DelayEstimate::kLowSignal | DelayEstimate::kSkipped) && e.peak == 0);
+    // loud reference, silent microphone: no correlation -> low signal, not edge
+    std::vector<int16_t> zero(kSnapshotLength, 0);
+    DelayConfig r1;
+    e = EstimateDelay(ref.data(), zero.data(), ref.size(), r1, scratch.data(), scratch.size());
+    assert((e.flags & DelayEstimate::kLowSignal) && !(e.flags & DelayEstimate::kEdge) &&
+           !(e.flags & DelayEstimate::kSkipped));
+    // invalid parameters
+    DelayConfig bad = c;
+    bad.guard = -1;
+    assert(EstimateDelay(ref.data(), mic.data(), ref.size(), bad, scratch.data(), scratch.size(),
+                         work.data(), work.size())
+               .flags == DelayEstimate::kBadArgs);
+    std::printf("pre-emphasis/gate: ok\n");
+}
+
+// Speech-like test signal: pulse train (f0 ~ 125 Hz, slow jitter) through two resonators
+// (500 Hz and 1500 Hz, r = 0.85). A strictly periodic pulse train keeps a second peak one
+// pitch period away whatever the estimator (a structural limit, see the evaluation tool).
+static std::vector<int16_t> Voiced(size_t n, unsigned seed) {
+    std::mt19937 rng(seed);
+    std::normal_distribution<double> nz(0, 1);
+    const double rr = 0.85, w1 = 2 * M_PI * 500.0 / 16000, w2 = 2 * M_PI * 1500.0 / 16000;
+    double a1 = 0, a2 = 0, b1 = 0, b2 = 0, period = 128, phase = 0;
+    std::vector<int16_t> v(n);
+    for (size_t i = 0; i < n; ++i) {
+        period = std::clamp(period + 0.05 * nz(rng), 110.0, 150.0);
+        phase += 1;
+        double x = 0.01 * nz(rng);
+        if (phase >= period) {
+            phase -= period;
+            x += 1;
+        }
+        const double ya = x + 2 * rr * std::cos(w1) * a1 - rr * rr * a2;
+        a2 = a1;
+        a1 = ya;
+        const double yb = x + 2 * rr * std::cos(w2) * b1 - rr * rr * b2;
+        b2 = b1;
+        b1 = yb;
+        v[i] = int16_t(std::clamp((ya + 0.5 * yb) * 2000, -32768.0, 32767.0));
+    }
+    return v;
+}
+
+static void TestRevisionOnVoicedSignal() {
+    // Low-frequency voiced signal: revision 1 rejects as ambiguous (wide main lobe), the
+    // pre-emphasized estimate finds the known delay. Two-path echo and noise included.
+    std::vector<float> scratch(kMaxLags);
+    std::vector<int16_t> work(2 * kSnapshotLength);
+    DelayConfig r1, r2;
+    r2.guard = 48;
+    r2.preemphasis_q15 = 31130;
+    int r1_valid_ok = 0, r2_valid_ok = 0, r2_false = 0, total = 0;
+    for (int lag : {0, 12, 37, 90, 150}) {
+        for (unsigned seed = 1; seed <= 4; ++seed) {
+            const auto ref = Voiced(kSnapshotLength, seed);
+            auto mic = Delayed(ref, lag, seed + 100, 200);
+            const auto refl = Delayed(ref, lag + 30, seed + 200, 0);  // 0.5 x 0.5 reflection
+            for (size_t n = 0; n < mic.size(); ++n)
+                mic[n] = int16_t(std::clamp(int(mic[n]) + refl[n] / 2, -32768, 32767));
+            const auto a = EstimateDelay(ref.data(), mic.data(), ref.size(), r1, scratch.data(),
+                                         scratch.size());
+            const auto b = EstimateDelay(ref.data(), mic.data(), ref.size(), r2, scratch.data(),
+                                         scratch.size(), work.data(), work.size());
+            r1_valid_ok += (a.flags & DelayEstimate::kValid) && std::abs(a.lag - lag) <= 2;
+            const bool bv = b.flags & DelayEstimate::kValid;
+            r2_valid_ok += bv && std::abs(b.lag - lag) <= 2;
+            r2_false += bv && std::abs(b.lag - lag) > 2;
+            ++total;
+        }
+    }
+    std::printf("voiced: r1 valid+correct %d/%d, r2 %d/%d (false %d)\n", r1_valid_ok, total,
+                r2_valid_ok, total, r2_false);
+    assert(r2_false == 0);
+    assert(r2_valid_ok >= 14 && r2_valid_ok > r1_valid_ok);
+    std::printf("revision on voiced: ok\n");
+}
+
+static void TestArmedSnapshot() {
+    Snapshot<480> s;
+    std::vector<int16_t> mics(320, 1), ref(160, 2);
+    assert(s.Request(1000));
+    assert(!s.Request(1000));  // one request at a time: never accumulates
+    s.AddBlock(mics.data(), ref.data(), 160, true, 1, 999);  // below the arm level: wait
+    s.AddBlock(mics.data(), ref.data(), 160, true, 2, 10);
+    assert(!s.Ready());
+    assert(s.Cancel());  // not filling yet: withdrawn
+    assert(!s.Cancel());
+    s.AddBlock(mics.data(), ref.data(), 160, true, 3, 5000);  // idle: ignored
+    assert(!s.Ready());
+    assert(s.Request(1000));
+    s.AddBlock(mics.data(), ref.data(), 160, true, 4, 1000);  // armed: starts filling
+    assert(!s.Cancel());                                      // filling: cannot cancel
+    s.AddBlock(mics.data(), ref.data(), 160, true, 5, 0);     // keeps filling through a pause
+    s.AddBlock(mics.data(), ref.data(), 160, true, 6, 0);
+    assert(s.Ready() && s.end_us() == 6);
+    s.Release();
+    assert(s.Request(0));  // arm 0 = immediate (revision 1 behaviour)
+    for (int b = 0; b < 3; ++b)
+        s.AddBlock(mics.data(), ref.data(), 160, true, 10 + b);
+    assert(s.Ready() && s.end_us() == 12);
+    // the aggregator exposes the last block's reference energy for arming
+    FrameRing ring;
+    FrameAggregator agg;
+    std::vector<int16_t> r3(160, 300);
+    agg.AddBlock(mics.data(), r3.data(), 160, 1, true, 0, ring);
+    assert(agg.LastBlockRefMeanSquare() == 90000);
+    std::printf("armed snapshot: ok\n");
+}
+
+static void TestVad() {
+    VadAccumulator a;
+    uint32_t rises = 0, on_ms = 0;
+    a.OnEvent(1000000, true);
+    a.OnEvent(1300000, false);
+    a.OnEvent(2000000, true);
+    a.Take(2500000, rises, on_ms);  // open interval counted up to now
+    assert(rises == 2 && on_ms == 800 && a.on());
+    a.OnEvent(2600000, false);
+    a.Take(3000000, rises, on_ms);
+    assert(rises == 0 && on_ms == 100 && !a.on());
+    a.Take(4000000, rises, on_ms);
+    assert(rises == 0 && on_ms == 0);
+
+    auto buffers = std::make_unique<Buffers>();
+    // VAD on at 0.95 s, off 1.25 s, on 1.72 s (last 3 s before 3.0 s = bins from 0.0 s)
+    buffers->events.PushShared(Pack(Event{-50000, kVad, 0, 0}));  // known state before
+    buffers->events.PushShared(Pack(Event{950000, kVad, 1, 0}));
+    buffers->events.PushShared(Pack(Event{1000000, kState, 6, 0}));  // other kinds ignored
+    buffers->events.PushShared(Pack(Event{1250000, kVad, 0, 0}));
+    buffers->events.PushShared(Pack(Event{1720000, kVad, 1, 0}));
+    buffers->events.PushShared(Pack(Event{3100000, kVad, 0, 0}));  // after the end: ignored
+    const auto t = ExtractVad(buffers->events, 3000000, 30, 100000);
+    const std::string got(t.v.data());
+    assert(got.size() == 30);
+    assert(got == std::string(9, '0') + "1111" + std::string(4, '0') + std::string(13, '1'));
+    // no VAD event before the window left in the ring: unknown until the first one
+    Buffers fresh;
+    fresh.events.PushShared(Pack(Event{2500000, kVad, 1, 0}));
+    const std::string u(ExtractVad(fresh.events, 3000000, 30, 100000).v.data());
+    assert(u == std::string(25, '?') + std::string(5, '1'));
+    std::printf("vad: ok\n");
+}
+
 int main() {
     TestEnergyAndDb();
     TestAggregatorFlags();
@@ -354,5 +556,10 @@ int main() {
     TestSnapshotProducer();
     TestHistoryBins();
     TestStopContext();
+    TestMicStats();
+    TestPreEmphasisAndGate();
+    TestRevisionOnVoicedSignal();
+    TestArmedSnapshot();
+    TestVad();
     std::printf("bargein diag: all ok\n");
 }

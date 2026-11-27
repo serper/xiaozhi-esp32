@@ -152,7 +152,7 @@ void DualMicI2sAudioCodec::BargeinBlock(uint32_t ref_missing) {
     bargein_frames_.AddBlock(pending_mics_.data(), reference_.data(), spuc::kBlockFrames,
                              pending_end_us_, consecutive, ref_missing, b->frames);
     b->snapshot.AddBlock(pending_mics_.data(), reference_.data(), spuc::kBlockFrames, consecutive,
-                         pending_end_us_);
+                         pending_end_us_, bargein_frames_.LastBlockRefMeanSquare());
     auto& g = bargein::g_counters;
     bargein::RecordCost(g.block_hook_max_us, g.block_hook_sum_us, g.block_hook_n,
                         uint32_t(esp_timer_get_time() - start));
