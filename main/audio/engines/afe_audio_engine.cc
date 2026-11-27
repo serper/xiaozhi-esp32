@@ -21,6 +21,9 @@
 
 #include "audio_service.h"
 #include "wake_words/custom_wake_word.h"
+#if CONFIG_SPUC_BARGEIN_DIAG
+#include "audio/bargein_diag.h"
+#endif
 
 #define TAG "AfeAudioEngine"
 
@@ -1004,6 +1007,16 @@ void AfeAudioEngine::HandleVoiceResult(const afe_fetch_result_t* result) {
     if (output_reset_pending_.exchange(false)) {
         output_buffer_.clear();
     }
+#if CONFIG_SPUC_BARGEIN_DIAG
+    {
+        // Raw AFE VAD transitions (independent of is_speaking_), audio_afe task only.
+        static int bargein_vad = -1;
+        if (int(result->vad_state) != bargein_vad) {
+            bargein_vad = int(result->vad_state);
+            bargein::RecordEvent(esp_timer_get_time(), bargein::kVad, uint16_t(bargein_vad));
+        }
+    }
+#endif
     if (vad_state_change_callback_) {
         if (result->vad_state == VAD_SPEECH && !is_speaking_) {
             is_speaking_ = true;
@@ -1348,6 +1361,9 @@ void AfeAudioEngine::IngressTask() {
             // block starts the new span. ApplyPendingReset() clears the pre-gap staging.
             episode_epoch = reset_epochs_.Request();
             audio_ingress::g_recovery.episodes.fetch_add(1, std::memory_order_relaxed);
+#if CONFIG_SPUC_BARGEIN_DIAG
+            bargein::RecordEvent(esp_timer_get_time(), bargein::kP4Open, 0, episode_epoch);
+#endif
             audio_ingress::g_recovery.resets_requested.store(episode_epoch,
                                                              std::memory_order_relaxed);
             episode_open = true;
@@ -1500,6 +1516,9 @@ void AfeAudioEngine::IngressTask() {
             const uint32_t took =
                 uint32_t(std::min<int64_t>(esp_timer_get_time() - episode_start_us, UINT32_MAX));
             audio_ingress::g_recovery.RecordRecovery(took);
+#if CONFIG_SPUC_BARGEIN_DIAG
+            bargein::RecordEvent(esp_timer_get_time(), bargein::kP4Recovered, 0, took);
+#endif
             episode_open = false;
         }
 #endif

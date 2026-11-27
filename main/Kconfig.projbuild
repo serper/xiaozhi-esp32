@@ -1410,6 +1410,37 @@ config SPUC_AFE_RECOVERY_TIMEOUT_MS
         fed) and the ingress keeps draining the queue; the open episode still admits nothing
         until the reset is confirmed. Counted as recovery timeouts.
 
+config SPUC_BARGEIN_DIAG
+    bool "SPuC (diagnostic): barge-in / echo observation"
+    depends on BOARD_TYPE_SPUC_S3_N16R8_DUALMIC_ST7789 && SPUC_ASYNC_CAPTURE && SPUC_DIAG_2K2
+    default n
+    help
+        Observational only, off by default. Records 100 ms energies of both microphones and of
+        the AEC reference, the energy of every uplink frame, local VAD transitions, tts/stt/
+        abort/state/volume/P4 events with their esp_timer timestamps, and the playback context
+        at each tts stop. Once per report the 2K.2 task (priority 0) estimates the delay between
+        the reference and mic1 by cross-correlation and prints, for each tts stop / stt, the
+        energies of the previous 3 s. No PCM, encoded audio or text is stored. AEC, VAD,
+        WakeNet, the uplink and the playback path are unchanged; the producers only add
+        lock-free ring writes (about 24 KB in PSRAM).
+
+config SPUC_BARGEIN_DIAG_MIN_LAG
+    int "SPuC barge-in diag: most negative correlation lag (samples at 16 kHz)"
+    depends on SPUC_BARGEIN_DIAG
+    range -256 0
+    default -32
+
+config SPUC_BARGEIN_DIAG_MAX_LAG
+    int "SPuC barge-in diag: largest correlation lag (samples at 16 kHz)"
+    depends on SPUC_BARGEIN_DIAG
+    range 16 768
+    default 160
+    help
+        Positive lag: the microphone is late with respect to the reference the AEC receives.
+        Window 1024 samples; window + |min| + max must not exceed 2048 (the snapshot length),
+        which the ranges guarantee. A peak at either end is flagged as edge (not valid) so the
+        range can be widened.
+
 config SPUC_MAIN_LVGL_NONBLOCKING
     bool "SPuC 2K.3: main task never waits long for the LVGL lock"
     depends on BOARD_TYPE_SPUC_S3_N16R8_DUALMIC_ST7789

@@ -39,6 +39,7 @@ VARIANT_DISPLAY = "spuc-s3-n16r8-dualmic-st7789-display-rot180-spi40"
 VARIANT_EXPR = "spuc-s3-n16r8-dualmic-st7789-expressions-1"  # display-rot180-spi40 + the expressive face
 VARIANT_EXPR2 = "spuc-s3-n16r8-dualmic-st7789-expressions-2"  # expressions-1 + oval eyes
 VARIANT_EXPR2_P4 = "spuc-s3-n16r8-dualmic-st7789-expressions-2-p4"  # expressions-2 + P4 AFE recovery
+VARIANT_EXPR2_P4_BI = "spuc-s3-n16r8-dualmic-st7789-expressions-2-p4-bi"  # P4 + barge-in diagnostics
 CXX = ["c++", "-std=c++23", "-O1", "-Wall", "-Wextra", "-Werror", "-pthread",
        "-fsanitize=undefined", "-fno-sanitize-recover=undefined"]
 
@@ -448,7 +449,7 @@ class SourceContractTests(unittest.TestCase):
         for name, opts in builds.items():
             self.assertEqual("CONFIG_SPUC_AFE_FETCH_CREDITS=y" in opts,
                              name in (VARIANT, VARIANT_2K2_DIAG, VARIANT_2K3, VARIANT_2K4,
-                                      VARIANT_2K5, VARIANT_2K6, VARIANT_2K6S, VARIANT_2K6E, VARIANT_2K6F, VARIANT_DISPLAY, VARIANT_EXPR, VARIANT_EXPR2, VARIANT_EXPR2_P4), name)
+                                      VARIANT_2K5, VARIANT_2K6, VARIANT_2K6S, VARIANT_2K6E, VARIANT_2K6F, VARIANT_DISPLAY, VARIANT_EXPR, VARIANT_EXPR2, VARIANT_EXPR2_P4, VARIANT_EXPR2_P4_BI), name)
 
     def test_codec_report_line_is_flag_scoped(self):
         codec = (BOARD / "dual_mic_i2s_audio_codec.cc").read_text()

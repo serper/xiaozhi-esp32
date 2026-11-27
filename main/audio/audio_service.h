@@ -140,6 +140,10 @@ public:
     bool IsVoiceDetected() const { return voice_detected_; }
     bool IsIdle();
     bool IsPlaybackIdle();
+#if CONFIG_SPUC_BARGEIN_DIAG
+    // Barge-in diagnostics: queue depths and drained state, false if the lock is busy.
+    bool BargeinPlaybackContext(uint32_t& decode_depth, uint32_t& playback_depth, bool& idle);
+#endif
     bool IsWakeWordRunning() const {
         return xEventGroupGetBits(event_group_) & AS_EVENT_WAKE_WORD_RUNNING;
     }

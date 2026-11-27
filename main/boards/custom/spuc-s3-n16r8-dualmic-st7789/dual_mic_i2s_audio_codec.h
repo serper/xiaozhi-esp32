@@ -11,6 +11,9 @@
 #if CONFIG_SPUC_DIAG_2K2
 #include "audio/diag_2k2.h"
 #endif
+#if CONFIG_SPUC_BARGEIN_DIAG
+#include "audio/bargein_diag.h"
+#endif
 
 class DualMicI2sAudioCodec : public AudioCodec {
 public:
@@ -104,5 +107,11 @@ private:
     std::atomic<int> volume_{70};
 #if CONFIG_SPUC_DIAG_2K2
     diag2k2::WriteCadence diag_write_;  // audio output task only
+#endif
+#if CONFIG_SPUC_BARGEIN_DIAG
+    // audio_input only: 100 ms energy frames and the delay snapshot (bargein_diag.h).
+    void BargeinBlock(uint32_t ref_missing);
+    bargein::FrameAggregator bargein_frames_;
+    bool bargein_gap_ = false;
 #endif
 };

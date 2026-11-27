@@ -132,7 +132,32 @@ void DualMicI2sAudioCodec::SetOutputVolume(int volume) {
     volume = std::clamp(volume, 0, 100);
     volume_.store(volume);
     AudioCodec::SetOutputVolume(volume);
+#if CONFIG_SPUC_BARGEIN_DIAG
+    bargein::RecordEvent(esp_timer_get_time(), bargein::kVolume, uint16_t(volume));
+#endif
 }
+
+#if CONFIG_SPUC_BARGEIN_DIAG
+// audio_input only (StageBlock): energy of the block the AFE receives and, on request, a copy
+// of mic1/reference for the reporter's delay estimate. Bounded loops, no lock, no wait.
+void DualMicI2sAudioCodec::BargeinBlock(uint32_t ref_missing) {
+    const int64_t start = esp_timer_get_time();
+    bargein::Buffers* b = bargein::g_buffers.load(std::memory_order_acquire);
+    if (b == nullptr) {
+        bargein::g_counters.not_ready.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    const bool consecutive = !bargein_gap_;
+    bargein_gap_ = false;
+    bargein_frames_.AddBlock(pending_mics_.data(), reference_.data(), spuc::kBlockFrames,
+                             pending_end_us_, consecutive, ref_missing, b->frames);
+    b->snapshot.AddBlock(pending_mics_.data(), reference_.data(), spuc::kBlockFrames, consecutive,
+                         pending_end_us_);
+    auto& g = bargein::g_counters;
+    bargein::RecordCost(g.block_hook_max_us, g.block_hook_sum_us, g.block_hook_n,
+                        uint32_t(esp_timer_get_time() - start));
+}
+#endif
 
 void DualMicI2sAudioCodec::EnableInput(bool enable) {
     // Only AudioInputTask owns channel transitions and Read/staging state.
@@ -410,14 +435,23 @@ bool DualMicI2sAudioCodec::StageBlock() {
         bool consecutive = pending_ && received_sequence_ == pending_sequence_ + 1;
         if (consecutive) {
             portENTER_CRITICAL(&history_lock_);
+#if CONFIG_SPUC_BARGEIN_DIAG
+            const size_t bargein_missing = history_.Read(
+                pending_end_us_ - spuc::kBlockUs - AUDIO_REFERENCE_DELAY_US, reference_.data());
+            diagnostics_.reference_missing_frames += bargein_missing;
+#else
             diagnostics_.reference_missing_frames += history_.Read(
                 pending_end_us_ - spuc::kBlockUs - AUDIO_REFERENCE_DELAY_US, reference_.data());
+#endif
             portEXIT_CRITICAL(&history_lock_);
             for (size_t i = 0; i < spuc::kBlockFrames; ++i) {
                 staged_mmr_[3 * i] = pending_mics_[2 * i];
                 staged_mmr_[3 * i + 1] = pending_mics_[2 * i + 1];
                 staged_mmr_[3 * i + 2] = reference_[i];
             }
+#if CONFIG_SPUC_BARGEIN_DIAG
+            BargeinBlock(uint32_t(bargein_missing));
+#endif
 
 #if CONFIG_SPUC_ASYNC_CAPTURE
             staged_metadata_ = {pending_end_us_, pending_sequence_, true};
@@ -430,6 +464,9 @@ bool DualMicI2sAudioCodec::StageBlock() {
             ++diagnostics_.rx_discontinuities;
 #if CONFIG_SPUC_TX_TRACE
             stream_trace::Record(stream_trace::RxGap, received_sequence_, pending_sequence_);
+#endif
+#if CONFIG_SPUC_BARGEIN_DIAG
+            bargein_gap_ = true;  // the next diagnostic frame is marked as discontinuous
 #endif
 
             portEXIT_CRITICAL(&history_lock_);

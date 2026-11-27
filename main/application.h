@@ -54,6 +54,10 @@ enum AecMode {
 
 struct ApplicationSessionEnv;
 
+#if CONFIG_SPUC_BARGEIN_DIAG
+struct cJSON;
+#endif
+
 class Application {
 public:
     static Application& GetInstance() {
@@ -251,6 +255,9 @@ private:
     void InitializeProtocol();
     void ShowActivationCode(const std::string& code, const std::string& message);
     void SetListeningMode(ListeningMode mode);
+#if CONFIG_SPUC_BARGEIN_DIAG
+    void BargeinTtsEvent(const char* state, const struct cJSON* root);
+#endif
     ListeningMode GetDefaultListeningMode() const;
     
     // State change handler called by state machine

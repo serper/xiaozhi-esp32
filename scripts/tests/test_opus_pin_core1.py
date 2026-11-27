@@ -29,6 +29,7 @@ VARIANT_DISPLAY = "spuc-s3-n16r8-dualmic-st7789-display-rot180-spi40"  # same op
 VARIANT_EXPR = "spuc-s3-n16r8-dualmic-st7789-expressions-1"  # display-rot180-spi40 + the expressive face
 VARIANT_EXPR2 = "spuc-s3-n16r8-dualmic-st7789-expressions-2"  # expressions-1 + oval eyes
 VARIANT_EXPR2_P4 = "spuc-s3-n16r8-dualmic-st7789-expressions-2-p4"  # expressions-2 + P4 AFE recovery
+VARIANT_EXPR2_P4_BI = "spuc-s3-n16r8-dualmic-st7789-expressions-2-p4-bi"  # P4 + barge-in diagnostics
 BASE = "spuc-s3-n16r8-dualmic-st7789-2k6e-opus-obs"
 FLAG = "CONFIG_SPUC_OPUS_PIN_CORE1"
 
@@ -165,7 +166,7 @@ class ContractTests(unittest.TestCase):
                   for b in json.loads((BOARD / "config.json").read_text())["builds"]}
         self.assertEqual(builds[VARIANT], builds[BASE] + [FLAG + "=y"])
         for name, opts in builds.items():
-            self.assertEqual(FLAG + "=y" in opts, name in (VARIANT, VARIANT_DISPLAY, VARIANT_EXPR, VARIANT_EXPR2, VARIANT_EXPR2_P4), name)
+            self.assertEqual(FLAG + "=y" in opts, name in (VARIANT, VARIANT_DISPLAY, VARIANT_EXPR, VARIANT_EXPR2, VARIANT_EXPR2_P4, VARIANT_EXPR2_P4_BI), name)
 
     def test_off_keeps_original_on_only_swaps_the_call(self):
         s = SERVICE.read_text()

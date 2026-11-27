@@ -15,6 +15,9 @@
 #if CONFIG_SPUC_OPUS_PIN_CORE1
 #include "audio/opus_task_affinity.h"
 #endif
+#if CONFIG_SPUC_BARGEIN_DIAG
+#include "audio/bargein_diag.h"
+#endif
 
 #define RATE_CVT_CFG(_src_rate, _dest_rate, _channel)                                        \
     (esp_ae_rate_cvt_cfg_t) {                                                                \
@@ -794,6 +797,16 @@ void AudioService::OpusCodecTask() {
             packet->sample_rate = 16000;
             packet->timestamp = task.timestamp;
 
+#if CONFIG_SPUC_BARGEIN_DIAG
+            if (task.type == kAudioTaskTypeEncodeToSendQueue) {
+                // Energy of the frame actually sent (no PCM kept), opus_codec task only.
+                const int64_t bargein_start = esp_timer_get_time();
+                bargein::OnUplink(task.pcm.data(), task.pcm.size(), bargein_start);
+                auto& g = bargein::g_counters;
+                bargein::RecordCost(g.uplink_hook_max_us, g.uplink_hook_sum_us, g.uplink_hook_n,
+                                    uint32_t(esp_timer_get_time() - bargein_start));
+            }
+#endif
             if (opus_encoder_ != nullptr && task.pcm.size() == encoder_frame_size_) {
                 packet->payload.resize(encoder_outbuf_size_);
                 esp_audio_enc_in_frame_t in = {
@@ -1031,6 +1044,9 @@ void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t
 }
 
 bool AudioService::PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait) {
+#if CONFIG_SPUC_BARGEIN_DIAG
+    bargein::OnAudioRx(esp_timer_get_time());  // transport-neutral: last TTS audio packet
+#endif
 #if CONFIG_SPUC_SCHED_DIAGNOSTICS
     auto diag_arrival = esp_timer_get_time();
     scheduling_trace::Span receive_mutex(scheduling_trace::QueueLock);
@@ -1252,6 +1268,20 @@ bool AudioService::IsIdle() {
     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
     return audio_encode_queue_.empty() && IsPlaybackDrainedLocked() && audio_testing_queue_.empty();
 }
+
+#if CONFIG_SPUC_BARGEIN_DIAG
+bool AudioService::BargeinPlaybackContext(uint32_t& decode_depth, uint32_t& playback_depth,
+                                          bool& idle) {
+    // Called from the transport task on tts stop: never waits for the audio queue mutex.
+    std::unique_lock<std::mutex> lock(audio_queue_mutex_, std::try_to_lock);
+    if (!lock.owns_lock())
+        return false;
+    decode_depth = uint32_t(audio_decode_queue_.size());
+    playback_depth = uint32_t(audio_playback_queue_.size());
+    idle = IsPlaybackDrainedLocked();
+    return true;
+}
+#endif
 
 bool AudioService::IsPlaybackIdle() {
     std::lock_guard<std::mutex> lock(audio_queue_mutex_);

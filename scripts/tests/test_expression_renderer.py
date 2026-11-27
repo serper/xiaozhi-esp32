@@ -368,8 +368,8 @@ class SourceContractTests(unittest.TestCase):
         self.assertEqual(exp, base + ["CONFIG_SPUC_EXPRESSIONS=y", "CONFIG_SPUC_EXPRESSIONS_DIAG=y"])
         self.assertEqual(builds["spuc-s3-n16r8-dualmic-st7789-expressions-2"], exp + ["CONFIG_SPUC_EXPRESSIONS_OVAL=y"])
         for name, opts in builds.items():
-            self.assertEqual("CONFIG_SPUC_EXPRESSIONS=y" in opts, name.endswith(("-expressions-1", "-expressions-2", "-expressions-2-p4")), name)
-            self.assertEqual("CONFIG_SPUC_EXPRESSIONS_OVAL=y" in opts, name.endswith(("-expressions-2", "-expressions-2-p4")), name)
+            self.assertEqual("CONFIG_SPUC_EXPRESSIONS=y" in opts, name.endswith(("-expressions-1", "-expressions-2", "-expressions-2-p4", "-expressions-2-p4-bi")), name)
+            self.assertEqual("CONFIG_SPUC_EXPRESSIONS_OVAL=y" in opts, name.endswith(("-expressions-2", "-expressions-2-p4", "-expressions-2-p4-bi")), name)
 
 
 if __name__ == "__main__":

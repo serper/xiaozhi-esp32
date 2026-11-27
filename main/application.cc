@@ -18,6 +18,9 @@
 #if CONFIG_SPUC_DIAG_2K2
 #include "audio/diag_2k2.h"
 #endif
+#if CONFIG_SPUC_BARGEIN_DIAG
+#include "audio/bargein_diag.h"
+#endif
 #if CONFIG_SPUC_DIAG_2K6
 #include "audio/diag_2k6.h"
 #endif
@@ -184,6 +187,16 @@ void Application::Initialize() {
         // Reset-origin context for the 2K.6b capture trigger (diagnostic only). Runs inside
         // TransitionTo(), before any reset request of the new state can be made.
         diag2k6::OnDeviceState(static_cast<int>(old_state), static_cast<int>(new_state));
+#endif
+#if CONFIG_SPUC_BARGEIN_DIAG
+        {
+            const int64_t now = esp_timer_get_time();
+            bargein::RecordEvent(now, bargein::kState, uint16_t(new_state));
+            if (new_state == kDeviceStateSpeaking) {
+                auto* codec = Board::GetInstance().GetAudioCodec();
+                bargein::RecordEvent(now, bargein::kVolume, uint16_t(codec->output_volume()), 1);
+            }
+        }
 #endif
         xEventGroupSetBits(event_group_, MAIN_EVENT_STATE_CHANGED);
     });
@@ -807,6 +820,9 @@ void Application::InitializeProtocol() {
             if (!cJSON_IsString(state)) {
                 return;
             }
+#if CONFIG_SPUC_BARGEIN_DIAG
+            BargeinTtsEvent(state->valuestring, root);
+#endif
             if (strcmp(state->valuestring, "start") == 0) {
                 Schedule([this]() {
                     aborted_ = false;
@@ -843,6 +859,14 @@ void Application::InitializeProtocol() {
             }
         } else if (strcmp(type->valuestring, "stt") == 0) {
             auto text = cJSON_GetObjectItem(root, "text");
+#if CONFIG_SPUC_BARGEIN_DIAG
+            // Length only, never the text.
+            bargein::RecordEvent(
+                esp_timer_get_time(), bargein::kStt,
+                uint16_t(cJSON_IsString(text) ? std::min<size_t>(strlen(text->valuestring), 0xFFFF)
+                                              : 0),
+                uint32_t(GetDeviceState()));
+#endif
             if (cJSON_IsString(text)) {
                 std::vector<TextGlyph> glyphs;
                 uint8_t bpp = 0;
@@ -1851,11 +1875,40 @@ void Application::Schedule(std::function<void()>&& callback) {
 
 void Application::AbortSpeaking(AbortReason reason) {
     ESP_LOGI(TAG, "Abort speaking");
+#if CONFIG_SPUC_BARGEIN_DIAG
+    bargein::RecordEvent(esp_timer_get_time(), bargein::kAbort, uint16_t(reason));
+#endif
     aborted_ = true;
     if (protocol_) {
         protocol_->SendAbortSpeaking(reason);
     }
 }
+
+#if CONFIG_SPUC_BARGEIN_DIAG
+// Transport task (OnIncomingJson). tts events with their arrival time; on stop, the playback
+// context: ms since the last TTS audio packet, queue depths and drained state (try-lock only).
+void Application::BargeinTtsEvent(const char* state, const struct cJSON* root) {
+    const int64_t now = esp_timer_get_time();
+    if (strcmp(state, "start") == 0) {
+        bargein::RecordEvent(now, bargein::kTtsStart);
+    } else if (strcmp(state, "stop") == 0) {
+        const int64_t last = bargein::g_counters.last_audio_rx_us.load(std::memory_order_relaxed);
+        const uint32_t since_ms =
+            last > 0 ? uint32_t(std::min<int64_t>((now - last) / 1000, 0xFFFF)) : 0xFFFF;
+        uint32_t decode = 0, playback = 0;
+        bool idle = false;
+        const bool got = audio_service_.BargeinPlaybackContext(decode, playback, idle);
+        bargein::RecordEvent(now, bargein::kTtsStop, uint16_t(GetDeviceState()),
+                             bargein::PackStopContext(since_ms, decode, playback, !got, idle));
+    } else if (strcmp(state, "sentence_start") == 0) {
+        auto text = cJSON_GetObjectItem(root, "text");
+        bargein::RecordEvent(
+            now, bargein::kSentence,
+            uint16_t(cJSON_IsString(text) ? std::min<size_t>(strlen(text->valuestring), 0xFFFF)
+                                          : 0));
+    }
+}
+#endif
 
 void Application::SetListeningMode(ListeningMode mode) {
     listening_mode_ = mode;

@@ -27,6 +27,7 @@ KCONFIG = ROOT / "main/Kconfig.projbuild"
 BOARD = ROOT / "main/boards/custom/spuc-s3-n16r8-dualmic-st7789"
 DRIVER = ROOT / "scripts/tests/fixtures/afe_recovery_driver.cc"
 VARIANT_P4 = "spuc-s3-n16r8-dualmic-st7789-expressions-2-p4"
+VARIANT_P4_BI = "spuc-s3-n16r8-dualmic-st7789-expressions-2-p4-bi"  # P4 + CONFIG_SPUC_BARGEIN_DIAG only
 SIGNATURES = [
     "void AfeAudioEngine::Feed(std::vector<int16_t>&& data, AudioInputMetadata metadata)",
     "void AfeAudioEngine::FeedSynchronous(std::vector<int16_t>&& data, uint32_t generation)",
@@ -49,11 +50,35 @@ def epwt(purge):
             "-DCONFIG_SPUC_AFE_RECOVERY_TIMEOUT_MS=100", *W]
 
 
-POLICIES = {"legacy": [], "E": E, "W": W, "EW": E + W, "EPWT40": epwt(40), "EPWT60": epwt(60)}
+POLICIES = {"legacy": [], "E": E, "W": W, "EW": E + W, "EPWT40": epwt(40), "EPWT60": epwt(60),
+            "EPWT60BI": epwt(60) + ["-DCONFIG_SPUC_BARGEIN_DIAG=1"]}
 FIXED = ("E", "W", "EW", "EPWT40", "EPWT60")
 HAS_CXX = shutil.which("c++") is not None
 INVARIANTS = ("splice_within", "splice_no_reset", "stale_fetch", "credit_no_data", "wait_in_critical",
               "feed_inactive", "feed_before_session_reset")
+
+
+def strip_guarded(text, prefix):
+    """Drop every `#if <prefix>...` block up to its matching #else/#endif (nesting aware)."""
+    out, depth, skip_at = [], 0, None
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("#if"):
+            depth += 1
+            if skip_at is None and prefix in s:
+                skip_at = depth
+                continue
+        elif s.startswith("#else") and skip_at == depth:
+            skip_at = None
+            continue
+        elif s.startswith("#endif"):
+            depth -= 1
+            if skip_at is not None and depth < skip_at:
+                skip_at = None
+                continue
+        if skip_at is None:
+            out.append(line)
+    return "\n".join(out)
 
 
 def compile_cxx(source, out, flags):
@@ -221,6 +246,18 @@ class RecoverySimulationTests(unittest.TestCase):
         self.assertEqual(r["rst_req"], r["p4_episodes"], r)
         self.assertLess(r["recovery_max_ms"], 30, r)
 
+    def test_bargein_diagnostics_do_not_change_the_recovery(self):
+        # The barge-in diagnostic hooks in the ingress only record events: identical results,
+        # and one P4 open / recovered event per episode.
+        for kw in (dict(duration_s=60, feed_ms=62, ar=0.9, ar_sd_ms=2.6, turns="30:10:48", seed=3),
+                   dict(duration_s=30, feed_ms=45, jitter_ms=5, lost="1000", afe_stall="10:20")):
+            a = self.run_sim("EPWT60", **kw)
+            b = self.run_sim("EPWT60BI", **kw)
+            self.assertEqual({k: v for k, v in b.items() if not k.startswith("bi_")}, a, kw)
+            self.assertEqual(b["bi_open"], a["p4_episodes"], b)
+            self.assertEqual(b["bi_recovered"], a["recoveries"], b)
+            self.assertEqual(b["bi_lost"], 0, b)
+
     def test_lost_blocks_open_one_reset_each(self):
         r = self.matrix(duration_s=30, feed_ms=62, jitter_ms=6, lost="500,1200-1203,2000-2011", seed=5)
         for p, x in r.items():
@@ -358,7 +395,7 @@ class RecoveryContractTests(unittest.TestCase):
         builds = {b["name"]: b["sdkconfig_append"] for b in json.loads((BOARD / "config.json").read_text())["builds"]}
         for name, opts in builds.items():
             has = any("AFE_RECOVERY" in o for o in opts)
-            self.assertEqual(has, name == VARIANT_P4, name)
+            self.assertEqual(has, name in (VARIANT_P4, VARIANT_P4_BI), name)
         p4 = builds[VARIANT_P4]
         base = builds["spuc-s3-n16r8-dualmic-st7789-expressions-2"]
         # P4 adds only its recovery options and the Tmr Svc stack (2048 -> 3072 B, measured
@@ -366,7 +403,8 @@ class RecoveryContractTests(unittest.TestCase):
         self.assertEqual([o for o in p4 if "AFE_RECOVERY" not in o and "TIMER_TASK_STACK" not in o], base)
         self.assertEqual([o for o in p4 if "TIMER_TASK_STACK" in o], ["CONFIG_FREERTOS_TIMER_TASK_STACK_DEPTH=3072"])
         for name, opts in builds.items():
-            self.assertEqual(any("TIMER_TASK_STACK" in o for o in opts), name == VARIANT_P4, name)
+            self.assertEqual(any("TIMER_TASK_STACK" in o for o in opts), name in (VARIANT_P4, VARIANT_P4_BI), name)
+        self.assertEqual(builds[VARIANT_P4_BI], p4 + ["CONFIG_SPUC_BARGEIN_DIAG=y"])
         self.assertEqual(sorted(o for o in p4 if "AFE_RECOVERY" in o),
                          ["CONFIG_SPUC_AFE_RECOVERY_EPISODE=y", "CONFIG_SPUC_AFE_RECOVERY_NOTIFY=y",
                           "CONFIG_SPUC_AFE_RECOVERY_PURGE_MS=60", "CONFIG_SPUC_AFE_RECOVERY_TIMEOUT_MS=100"])
@@ -388,7 +426,7 @@ class RecoveryContractTests(unittest.TestCase):
         processing = method(src, "void AfeAudioEngine::ProcessingTask()")
         self.assertRegex(processing, r"ApplyAfeControls\(\);\n#if CONFIG_SPUC_AFE_RECOVERY_NOTIFY\n\s+xEventGroupSetBits\(event_group_, kIngressWake\);")
         # every P4 addition is behind its flag: removing the guarded blocks leaves no P4 symbol
-        stripped = re.sub(r"#if CONFIG_SPUC_AFE_RECOVERY_\w+.*?#endif", "", src + HEADER.read_text(), flags=re.S)
+        stripped = strip_guarded(src + HEADER.read_text(), "CONFIG_SPUC_AFE_RECOVERY_")
         self.assertNotRegex(stripped, r"reset_epochs_|kIngressWake|Purge\(|g_recovery")
         # The P4 counters stay out of AudioIngressDiagnostics and of the existing "Tmr Svc"
         # reporter (DualMicI2sAudioCodec::LogDiagnostics): its stack use must not grow.

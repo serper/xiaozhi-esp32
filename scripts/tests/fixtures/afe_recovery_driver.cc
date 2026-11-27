@@ -37,6 +37,9 @@
 #include "audio/afe_reset_epoch.h"
 #endif
 #include "audio/mmr_ingress.h"
+#if CONFIG_SPUC_BARGEIN_DIAG
+#include "audio/bargein_diag.h"
+#endif
 
 #ifndef CONFIG_SPUC_AFE_RECOVERY_PURGE_MS
 #define POLICY_PURGE_MS 0
@@ -463,6 +466,10 @@ int main(int argc, char** argv) {
     g_rng.seed(C.seed);
     S.now = S.t0;
     g_active_bits = AfeAudioEngine::kAfeActive | AfeAudioEngine::kVoiceProcessingEnabled;
+#if CONFIG_SPUC_BARGEIN_DIAG
+    static bargein::Buffers bargein_buffers;
+    bargein::g_buffers.store(&bargein_buffers);
+#endif
     auto* e = new AfeAudioEngine();
     e->input_buffer_.reserve(1024 * 3 * 3 + 480);
 #if CONFIG_SPUC_AFE_RECOVERY_EPISODE
@@ -640,6 +647,23 @@ int main(int argc, char** argv) {
         unsigned(g.episodes.load()), unsigned(g.purged.load()), unsigned(g.timeouts.load()),
         unsigned(g.resets_requested.load()), unsigned(g.resets_served.load()), unsigned(rec),
         g.recovery_max_us.load() / 1000.0, rec ? g.recovery_sum_us.load() / 1000.0 / rec : 0.0);
+#endif
+#if CONFIG_SPUC_BARGEIN_DIAG
+    {
+        unsigned opened = 0, recovered = 0, lost = 0;
+        const uint32_t head = bargein_buffers.events.Head();
+        for (uint32_t i = 0; i < head; ++i) {
+            bargein::EventRing::Record r;
+            if (bargein_buffers.events.Read(i, r) != bargein::EventRing::Got::Ok) {
+                ++lost;
+                continue;
+            }
+            const auto ev = bargein::UnpackEvent(r);
+            opened += ev.kind == bargein::kP4Open;
+            recovered += ev.kind == bargein::kP4Recovered;
+        }
+        std::printf(",\"bi_open\":%u,\"bi_recovered\":%u,\"bi_lost\":%u", opened, recovered, lost);
+    }
 #endif
     std::printf("}\n");
     delete e;
