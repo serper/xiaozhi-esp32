@@ -252,8 +252,8 @@ no se pide instantánea, que en la fase D eran 169 de 185.
   - `BargeinBlock`: marco de 112 → 128 B y +59 instrucciones (2 sumas más por muestra y el
     armado).
   - D2K2, peor camino (`bi-snap`): +240 B frente a r1 (`Events` 96 + `Snapshot` 576, ambas
-    `noinline`). Con los 1752 B libres medidos en la fase D, se esperan unos 1,5 KB libres
-    (inferencia).
+    `noinline`). r1 terminó la sesión de 3 h con 1704 B libres de mínimo (1752 B al cierre de
+    la fase D), así que para r2 se esperan unos 1,46 KB libres (inferencia).
 
 ### 8.4 Candidata r2
 
