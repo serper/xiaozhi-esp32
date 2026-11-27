@@ -116,6 +116,8 @@ f3fd9871). Herramientas: `tmp/tools/p4_bursts.py` y `p4_onsets.py`, fuera de Git
     98,7 bloques/s con reproducción continua. Se detuvo porque `Tmr Svc` llegó a 48 B libres de pila.
   - Candidata vigente `ecc8dcb` / `6ffc3e0c…` (pila de `Tmr Svc` 3072 B), sin instalar.
   - Pendiente: más sesiones con carga; validación real de AEC, VAD, WakeNet e interrupción por voz.
+  - Investigación de falsos barge-in: variante de diagnóstico `expressions-2-p4-bi` (`1b84321`,
+    `docs/esp32s3-voice-bargein-diag.md`), sin instalar.
   - Opciones Kconfig desactivadas por defecto: E, W, P (60 ms) y T (100 ms).
   - Detalle y resultados en `docs/esp32s3-voice-p4-afe-recovery.md`.
   - Pendiente: validación física autorizada y controlada.
