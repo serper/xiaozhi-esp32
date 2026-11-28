@@ -118,8 +118,9 @@ f3fd9871). Herramientas: `tmp/tools/p4_bursts.py` y `p4_onsets.py`, fuera de Git
   - Pendiente: más sesiones con carga; validación real de AEC, VAD, WakeNet e interrupción por voz.
   - Investigación de falsos barge-in: variante de diagnóstico `expressions-2-p4-bi`
     (`docs/esp32s3-voice-bargein-diag.md`). Revisión 1 (`1b84321`, `ea3fc87c…`) instalada y
-    probada en las fases C y D; revisión 2 (`112524d`, `6ef54331…`) validada offline, sin
-    instalar.
+    probada en las fases C y D; revisión 2 (`112524d`, `6ef54331…`) instalada y probada en
+    sus fases C y D (estimador agrupado en +35..+41 muestras); revisión 3 (`74c6d1d`,
+    `244bb6d1…`, ventanas de comienzo de reproducción) validada offline, sin instalar.
   - Opciones Kconfig desactivadas por defecto: E, W, P (60 ms) y T (100 ms).
   - Detalle y resultados en `docs/esp32s3-voice-p4-afe-recovery.md`.
   - Pendiente: validación física autorizada y controlada.

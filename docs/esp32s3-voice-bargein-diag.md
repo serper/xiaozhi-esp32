@@ -275,3 +275,154 @@ Pila de D2K2 en los volcados con la línea VAD; coste real de la estimación y d
 bloque; tasa de estimaciones válidas y su concentración en Speaking; utilidad de `bi-mic`
 para el protocolo de ruido N0–N4; comparación de núcleos solo si se compila la opción de
 núcleo 1.
+
+## 9. Revisión 3: ventanas de comienzo de reproducción (offline, no instalada)
+
+Motivo: en la fase D de r2, el corte inicial coincidió con un exceso de +13,6 dB del audio
+enviado sobre m1 en el primer comienzo de reproducción desde la creación del AFE. En otros 15
+comienzos observados (r1 y r2) el exceso fue de −23 a +3 dB. r2 solo ve un comienzo si hay
+un `tts stop` o un `stt` en los 3 s siguientes. Código en `fa50fed` y `74c6d1d`, dentro de
+`CONFIG_SPUC_BARGEIN_DIAG`. No cambian el PCM, AEC, SE/BSS, VAD, WakeNet, Opus, EPWT60, el
+volumen ni el uplink.
+
+### 9.1 Auditoría de los campos de ESP-SR 2.4.7 (`afe_fetch_result_t`)
+
+| Campo | Documentado (cabecera) | Verificado | Uso en r3 |
+|---|---|---|---|
+| `data` / `data_size` | salida del canal objetivo, tamaño en bytes | es el PCM que el motor ya consume (`HandleVoiceResult`) | energía por fetch, calculada en memoria; las muestras no se guardan |
+| `trigger_channel_id` | "channel index of output" | entero; no se ha verificado a qué etapa pertenece | valor por bloque de 100 ms y cambios (`*`) |
+| `data_volume` | volumen de la entrada en dB antes del AGC; ventana de unos 1,5 s con WakeNet, una trama sin él | float | media por bloque de 100 ms; solo se interpreta tal como lo documenta la cabecera |
+| `raw_data` / `raw_data_channels` | "multi-channel output data" / número de canales | el `afe_fetch` de 2 micrófonos guarda un puntero interno en ese campo; no se ha verificado su tamaño, formato ni etapa | **no se lee**: solo se registra si es nulo y cuántos canales declara |
+
+No se atribuye ninguna señal a la salida del AEC anterior a SE/BSS.
+
+### 9.2 Diseño
+
+- **Productor `audio_input`** (`BargeinBlock`, una comparación por bloque de 10 ms):
+  - `OnsetDetector` marca un comienzo en el primer bloque con referencia ≥ −40 dBFS tras al
+    menos 300 ms sin ninguno, en el primero de todos o en el primero tras una instancia
+    nueva del AFE.
+  - El evento `kPlayOnset` lleva el instante de adquisición del bloque, los ms desde la
+    última referencia activa (o "nunca") y la época del AFE.
+- **Productor `audio_afe`** (`HandleVoiceResult`):
+  - por fetch (32 ms), un registro en `FetchRing` de 512 entradas (unos 16 s) con la energía
+    de la salida, `trigger_channel_id`, `data_volume`, la presencia de `raw_data` y el VAD;
+  - el coste del hook se mide sin compare-exchange (`RecordCostSingle`).
+- **Creación del AFE:** `OnAfeCreated()` se llama tras crear el AFE y validar su geometría,
+  e incrementa la época (evento `kAfeCreated`).
+- **Reporter D2K2:**
+  - `OnsetClassifier` clasifica cada comienzo: `afe` (primero de la instancia), `session`
+    (primero de la sesión), `turn` (primero del turno) o `resume` (reanudación).
+  - `PendingOnsets` es una cola fija de 4. Si está llena, un comienzo que no sea `resume`
+    sustituye al `resume` más antiguo; si no, se descarta y se cuenta por clase.
+  - Un comienzo se vuelca cuando han pasado 1,5 s + 0,4 s, con un máximo de 2 por informe.
+    Si el volcado llega más de 15 s tarde se marca `late=1` y los bloques que falten salen
+    como `na`.
+- **Salida** `bi-on`, 10 líneas por comienzo:
+  - cabecera con `cls`, `sil`, `afe`, `first_afe`, `sess`, `turn`, `turn_dt`, `st`, `chg`
+    (estados entrados durante la ventana), `age` y `late`;
+  - 20 bloques de 100 ms (−0,5 s a +1,5 s; el bloque 5 contiene el comienzo) de `m1ac` y
+    `m2ac` (RMS sin DC), `rf`, `out` (salida del AFE), `up` (uplink), `vol`, `trig` y `vad`;
+  - el contador `on=vistos/volcados/tarde q= drop=afe/session/turn/resume` va en la línea
+    `bi`, y `fch=máx/media` en µs.
+- **Bases de tiempo:**
+  - m1, m2 y la referencia usan el instante de adquisición (ISR);
+  - `out`, el instante del fetch;
+  - `up`, el instante de codificación y envío.
+  - El desfase entre ellas no se corrige, porque no está medido.
+
+### 9.3 Validación offline
+
+- **Nuevos tests del driver:**
+  - detector: primera reproducción del arranque, primera tras una instancia nueva del AFE,
+    reproducción continua, pausas de 290 ms (no marcan comienzo) y de 300 ms, pausa de
+    45 min y señal insuficiente;
+  - clasificador: sesión desde Idle y desde Connecting, turnos, reanudaciones y comienzos
+    fuera de Speaking;
+  - cola: saturación, prioridad, descartes por clase, madurez y retención frente a la
+    capacidad de cada ring;
+  - ventana: alineación pre y post, RMS sin DC, energía de la salida, `trigger` con cambios
+    dentro de un bloque, volumen, cambio de sesión dentro de la ventana y reporter más
+    tarde que la retención;
+  - registros de fetch: nulos, NaN, límites y PCM no modificado; época del AFE.
+- **Contrato nuevo:** el hook de `HandleVoiceResult` solo lee, no desreferencia `raw_data` ni
+  escribe en el resultado. La marca del AFE va después de validar la geometría, y los
+  volcados y la cola están acotados.
+- **Suite de host completa:** 461 tests correctos, 5 omitidos.
+
+### 9.4 Binarios y recursos (IDF v6.0.3)
+
+- **Flag desactivado, frente a r2 desactivado:** solo difieren `EncodeWakeWordData`,
+  `EnableInput` y `FlushOutput`, por constantes de número de línea (comprobado: +14 y +6
+  líneas). Frente a `ecc8dcb`, las mismas 4 funciones de siempre.
+- **Flag activado, frente a r2, por objeto:**
+  - en `afe_audio_engine.cc`, solo `HandleVoiceResult`, `Initialize` (los hooks), el
+    `OnFetch` nuevo y la constante de línea de `EncodeWakeWordData`;
+  - `IngressTask`, `ProcessingTask`, `ApplyPendingReset` y los contadores P4 son idénticos;
+  - un primer intento con compare-exchange cambiaba el inlining de `RecordRecovery` y de
+    `Peak::Record`, por eso se corrigió en `74c6d1d`;
+  - el resto de cambios está en el reporter y en `BargeinBlock`.
+- **Recursos frente a r2:**
+  - Flash: +5328 B (bin de 2 664 400 B).
+  - SRAM estática: +576 B (data +544, bss +32).
+  - PSRAM: 52 144 B (+14 336, por `FetchRing`).
+- **Pila:**
+  - `BargeinBlock` 128 → 144 B (en `audio_input`, que tenía 4692 B libres).
+  - `HandleVoiceResult` 64 → 80 B, más `OnFetch` de 80 B (en `audio_afe`, que tenía 1804 B
+    libres).
+  - D2K2, peor camino: `DumpOnset` 624 + `ExtractVolume` 432 sin printf, o 624 + 112 + printf.
+    Se estiman unos 48 B más que el peor camino de r2 (`bi-snap`), es decir, unos 1,56 KB
+    libres frente a los 1608 B medidos (inferencia).
+- **CPU (estimación, sin medir):**
+  - unas 16 000 MAC/s en `audio_afe`;
+  - un volcado recorre unos 3000 registros de los rings y unos 1 KB de UART (unos 90 ms a
+    115 200 baudios); hay como máximo 2 por informe.
+
+### 9.5 Candidata r3
+
+Compilada desde `74c6d1d` con las mismas líneas que r2 (sdkconfig idéntico, `95f55d7f…`).
+
+| Artefacto | SHA-256 |
+|---|---|
+| `xiaozhi.bin` (2 664 400 B) | `244bb6d14957c368186f2d33e4d96d034cfcc8a8df825489f5887d445c5e580c` |
+| `xiaozhi.elf` | `73ea96f44e3df917148f48b4717b7051fd0346ec83ff5ee8d2cd6f2954696fc2` |
+| `xiaozhi.map` | `d00e782b9e8a461c60f65b67852bc4564659939101ee5f3e52a4443fc070fc2a` |
+| `sdkconfig` | `95f55d7fa25a4eba5f9f21eea10ef164afa0e88d5fe6557b54df9073e2cdd68d` |
+
+Manifiesto: `tmp/build/candidate-74c6d1d-SHA256SUMS` (`8a6a2267…`, fuera de Git).
+
+### 9.6 Protocolos físicos propuestos (no autorizados)
+
+**Piloto P0 (un arranque, el que produce la instalación):**
+1. Reposo de 10 min en Idle sin hablar.
+2. Sesión S1: «Alexa», saludo escuchado en silencio y 2 turnos cortos.
+3. 10 min de reposo y sesión S2 igual.
+4. 30 min de reposo y sesión S3 igual.
+5. «Adiós».
+
+Se anota la hora de cada paso. Objetivos:
+- validar `bi-on`, sus clases y tiempos, `fch` y la pila de D2K2;
+- comprobar que el primer comienzo es `cls=afe` y el de S2 y S3 es `cls=session`, con `sil`
+  de unos 10 y 30 min;
+- obtener la primera comparación `afe` frente a `session`.
+
+Paradas: las de siempre (Tmr Svc < 128 B, D2K2 < 512 B, panic o WDT, tormenta P4 real,
+pérdidas sostenidas de audio, regresión audible).
+
+**A. Primeras reproducciones tras el arranque** (requerirá autorizar reinicios):
+- 3 arranques controlados, cada uno con 10 min de reposo y una sesión como en P0.
+- Variable: exceso `out`−`m1ac` y `up`−`m1ac` en los bloques 5–10 del comienzo `afe`,
+  frente a los `turn` y `resume` del mismo arranque.
+
+**B. Reposo largo sin reiniciar el AFE:**
+- En un mismo arranque, sesiones tras 2, 10 y 30 min de reposo.
+- Variable: el mismo exceso en los comienzos `session`, en función de `sil`.
+
+**Interpretación:**
+
+| Resultado | Lectura |
+|---|---|
+| Exceso > 6 dB en la mayoría de comienzos `afe` y no en `session` | transitorio de inicialización de la instancia |
+| Exceso también en `session` y creciente con `sil` | efecto del reposo sin referencia |
+| `trig` cambia en esos mismos bloques | apoya re-convergencia o selección de SE/BSS |
+| Sin repetición | episodio aislado; la política del servidor queda como explicación más simple |
