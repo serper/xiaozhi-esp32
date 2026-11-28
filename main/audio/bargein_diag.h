@@ -150,6 +150,11 @@ enum Kind : uint16_t {
     kVad = 8,           // aux16 = AFE vad_state
     kP4Open = 9,        // aux32 = reset epoch
     kP4Recovered = 10,  // aux32 = microseconds until the first admitted block
+    // r3: t = acquisition start of the first block with reference >= -40 dBFS after >= 300 ms
+    // without one; aux16 = PackOnsetFlags(); aux32 = ms since the previous active reference
+    // block (0xFFFFFFFF = none since the codec started).
+    kPlayOnset = 11,
+    kAfeCreated = 12,  // aux32 = AFE creation epoch (1 = first instance)
 };
 struct Event {
     int64_t t_us = 0;
@@ -601,6 +606,320 @@ inline VadTrace ExtractVad(const EventRing& ring, int64_t t_end_us, size_t bins,
     return out;
 }
 
+// ------------------------------------------------------------------ r3: playback onsets
+// Producer (audio_input): one comparison per 10 ms block. An onset is the first block whose
+// reference reaches kOnsetActiveMeanSquare (-40 dBFS) after at least kOnsetMinSilenceUs
+// without such a block, the first one ever, or the first one after a new AFE instance.
+constexpr uint32_t kOnsetActiveMeanSquare = 107374;  // MeanSquareAtDb10(-400)
+constexpr int64_t kOnsetMinSilenceUs = 300000;
+constexpr uint32_t kOnsetNeverActive = 0xFFFFFFFFu;
+inline uint16_t PackOnsetFlags(uint32_t afe_epoch, bool first_since_afe, bool never_active) {
+    return uint16_t((afe_epoch & 0xFF) | (first_since_afe ? 0x100u : 0u) |
+                    (never_active ? 0x200u : 0u));
+}
+struct Onset {
+    bool fired = false;
+    int64_t t_us = 0;         // acquisition start of the onset block
+    uint32_t silence_ms = 0;  // since the end of the previous active block, or kOnsetNeverActive
+    bool first_since_afe = false, never_active = false;
+    uint32_t afe_epoch = 0;
+    uint16_t flags() const { return PackOnsetFlags(afe_epoch, first_since_afe, never_active); }
+};
+class OnsetDetector {
+public:
+    Onset Update(int64_t block_start_us, int64_t block_end_us, uint32_t ref_mean_square,
+                 uint32_t afe_epoch) {
+        Onset o;
+        if (ref_mean_square < kOnsetActiveMeanSquare)
+            return o;
+        const bool never = last_active_end_us_ < 0;
+        const int64_t gap = never ? 0 : block_start_us - last_active_end_us_;
+        const bool new_afe = afe_epoch != 0 && afe_epoch != epoch_seen_;
+        if (never || new_afe || gap >= kOnsetMinSilenceUs) {
+            o.fired = true;
+            o.t_us = block_start_us;
+            o.never_active = never;
+            o.silence_ms = never ? kOnsetNeverActive
+                                 : uint32_t(std::min<int64_t>(gap / 1000, kOnsetNeverActive - 1));
+            o.first_since_afe = new_afe;
+            o.afe_epoch = afe_epoch;
+            epoch_seen_ = afe_epoch;
+        }
+        last_active_end_us_ = block_end_us;
+        return o;
+    }
+
+private:
+    int64_t last_active_end_us_ = -1;
+    uint32_t epoch_seen_ = 0;
+};
+
+// AFE fetch results (audio_afe, HandleVoiceResult): energy of the output actually produced by
+// the AFE (result->data) and documented scalar fields. No PCM is kept. raw_data is NOT read:
+// its size, layout and stage are undocumented; only its presence and channel count are kept.
+//   [t_lo, t_hi, out_mean_square, trigger_channel_id, data_volume (centi-dB),
+//    meta = raw_channels(8) | raw_present(1)<<8 | no_data(1)<<9 | vad_state(8)<<16]
+using FetchRing = Ring<6, 512>;  // ~16 s of 32 ms fetches
+constexpr int32_t kVolumeInvalid = INT32_MIN;
+struct FetchRecord {
+    int64_t t_us = 0;
+    uint32_t out_mean_square = 0;
+    int32_t trigger = 0, volume_cdb = kVolumeInvalid;
+    uint32_t raw_channels = 0;
+    bool raw_present = false, no_data = false;
+    uint32_t vad = 0;
+};
+inline FetchRing::Record Pack(const FetchRecord& f) {
+    return {Lo(f.t_us),
+            Hi(f.t_us),
+            f.out_mean_square,
+            uint32_t(f.trigger),
+            uint32_t(f.volume_cdb),
+            (f.raw_channels & 0xFF) | (f.raw_present ? 0x100u : 0u) | (f.no_data ? 0x200u : 0u) |
+                ((f.vad & 0xFF) << 16)};
+}
+inline FetchRecord UnpackFetch(const FetchRing::Record& r) {
+    FetchRecord f;
+    f.t_us = Join(r[0], r[1]);
+    f.out_mean_square = r[2];
+    f.trigger = int32_t(r[3]);
+    f.volume_cdb = int32_t(r[4]);
+    f.raw_channels = r[5] & 0xFF;
+    f.raw_present = r[5] & 0x100;
+    f.no_data = r[5] & 0x200;
+    f.vad = (r[5] >> 16) & 0xFF;
+    return f;
+}
+inline int32_t VolumeToCentiDb(float v) {
+    return std::isfinite(v) && std::fabs(v) < 1e6f ? int32_t(std::lround(double(v) * 100.0))
+                                                   : kVolumeInvalid;
+}
+
+// Reporter: onset class from the event stream (kState and kPlayOnset, in ring order).
+enum OnsetClass : uint8_t { kAfeFirst = 0, kSessionFirst = 1, kTurnFirst = 2, kResume = 3 };
+inline const char* OnsetClassName(uint8_t c) {
+    static const char* const k[] = {"afe", "session", "turn", "resume"};
+    return c < 4 ? k[c] : "?";
+}
+struct OnsetInfo {
+    Event e;
+    uint8_t cls = kResume;
+    uint32_t session = 0, turn = 0;
+    int32_t turn_dt_ms = -1;  // since the latest Speaking entry (-1 = none)
+    int state = -1;
+};
+class OnsetClassifier {
+public:
+    // Device states (device_state.h): 3 Idle, 4 Connecting, 5 Listening, 6 Speaking.
+    void OnState(int64_t t_us, int state) {
+        const bool from_idle = state_ <= 3;  // unknown/starting/wifi/idle
+        if (state == 4 || (state == 5 && from_idle)) {
+            ++session_;
+            seen_in_session_ = false;
+        }
+        if (state == 6) {
+            ++turn_;
+            turn_start_us_ = t_us;
+            seen_in_turn_ = false;
+        }
+        state_ = state;
+    }
+    OnsetInfo Classify(const Event& e) {
+        OnsetInfo o;
+        o.e = e;
+        o.session = session_;
+        o.turn = turn_;
+        o.state = state_;
+        o.turn_dt_ms = turn_start_us_ >= 0 && e.t_us >= turn_start_us_
+                           ? int32_t(std::min<int64_t>((e.t_us - turn_start_us_) / 1000, INT32_MAX))
+                           : -1;
+        if (e.aux16 & 0x100)
+            o.cls = kAfeFirst;
+        else if (!seen_in_session_)
+            o.cls = kSessionFirst;
+        else if (!seen_in_turn_)
+            o.cls = kTurnFirst;
+        else
+            o.cls = kResume;
+        seen_in_session_ = seen_in_turn_ = true;
+        return o;
+    }
+
+private:
+    int state_ = -1;
+    uint32_t session_ = 0, turn_ = 0;
+    int64_t turn_start_us_ = -1;
+    bool seen_in_session_ = false, seen_in_turn_ = false;
+};
+
+// Reporter: bounded queue of onsets waiting until their post-window has been recorded.
+// Never grows: when full, a non-resume onset replaces the oldest resume; otherwise the new
+// onset is dropped. Every drop is counted per class.
+constexpr int64_t kOnsetPreUs = 500000, kOnsetPostUs = 1500000;
+constexpr int64_t kOnsetSettleUs = 400000;       // uplink frames are timestamped when sent
+constexpr int64_t kOnsetRetentionUs = 15000000;  // frames ring keeps 16 s
+class PendingOnsets {
+public:
+    static constexpr size_t kCapacity = 4;
+    bool Add(const OnsetInfo& o) {
+        if (n_ < kCapacity) {
+            q_[n_++] = o;
+            return true;
+        }
+        if (o.cls != kResume) {
+            for (size_t i = 0; i < n_; ++i) {
+                if (q_[i].cls == kResume) {
+                    ++dropped_[kResume];
+                    for (size_t j = i; j + 1 < n_; ++j)
+                        q_[j] = q_[j + 1];
+                    q_[n_ - 1] = o;
+                    return true;
+                }
+            }
+        }
+        ++dropped_[o.cls < 4 ? size_t(o.cls) : size_t(kResume)];
+        return false;
+    }
+    // Oldest onset whose post-window is complete at `now`.
+    bool PopDue(int64_t now_us, OnsetInfo& out) {
+        for (size_t i = 0; i < n_; ++i) {
+            if (now_us >= q_[i].e.t_us + kOnsetPostUs + kOnsetSettleUs) {
+                out = q_[i];
+                for (size_t j = i; j + 1 < n_; ++j)
+                    q_[j] = q_[j + 1];
+                --n_;
+                return true;
+            }
+        }
+        return false;
+    }
+    size_t size() const { return n_; }
+    uint32_t dropped(uint8_t cls) const { return cls < 4 ? dropped_[cls] : 0; }
+
+private:
+    std::array<OnsetInfo, kCapacity> q_{};
+    size_t n_ = 0;
+    std::array<uint32_t, 4> dropped_{};
+};
+
+// Window [t - 0.5 s, t + 1.5 s) in 100 ms bins (20). bin 0 = oldest; bin 5 holds the onset.
+constexpr size_t kOnsetBins = 20;
+constexpr int64_t kOnsetBinUs = 100000;
+inline int64_t OnsetWindowEnd(int64_t t_us) { return t_us + kOnsetPostUs; }
+// AC power (mean square minus mean^2) of one 100 ms frame of mic `c` (0 or 1).
+inline uint32_t FrameAc(const FrameRing::Record& r, int c) {
+    const Frame f = UnpackFrame(r);
+    const double n = double(f.blocks) * 160.0;
+    if (n <= 0)
+        return 0;
+    const double ms = double(c ? f.mic2 : f.mic1);
+    const double mean = double(c ? f.sum2 : f.sum1) / n;
+    return uint32_t(std::max(0.0, ms - mean * mean) + 0.5);
+}
+// Per-bin trigger_channel_id: last value as a digit ('+' >= 10, '<' negative), '*' when it
+// changed inside the bin, '-' no fetch record.
+struct TriggerTrace {
+    size_t count = 0;
+    std::array<char, Bins::kMax + 1> v{};
+    uint32_t changes = 0, lost = 0;
+};
+inline TriggerTrace ExtractTrigger(const FetchRing& ring, int64_t t_end_us, size_t bins,
+                                   int64_t bin_us) {
+    TriggerTrace out;
+    out.count = std::min(bins, Bins::kMax);
+    const int64_t t_begin = t_end_us - int64_t(out.count) * bin_us;
+    for (size_t b = 0; b < out.count; ++b)
+        out.v[b] = '-';
+    std::array<int32_t, Bins::kMax> first{}, last{};
+    std::array<bool, Bins::kMax> has{};
+    const uint32_t head = ring.Head();
+    const uint32_t span = uint32_t(std::min<size_t>(FetchRing::kCapacity, head));
+    int32_t prev = 0;
+    bool have_prev = false;
+    for (uint32_t i = head - span; i != head; ++i) {  // oldest first
+        FetchRing::Record r;
+        if (ring.Read(i, r) != FetchRing::Got::Ok) {
+            ++out.lost;
+            continue;
+        }
+        const FetchRecord f = UnpackFetch(r);
+        if (f.t_us < t_begin || f.t_us >= t_end_us)
+            continue;
+        const size_t b = size_t((f.t_us - t_begin) / bin_us);
+        if (!has[b])
+            first[b] = f.trigger;
+        has[b] = true;
+        if (have_prev && f.trigger != prev)
+            ++out.changes;
+        if (has[b] && f.trigger != first[b])
+            first[b] = INT32_MIN;  // changed inside the bin
+        last[b] = f.trigger;
+        prev = f.trigger;
+        have_prev = true;
+    }
+    for (size_t b = 0; b < out.count; ++b) {
+        if (!has[b])
+            continue;
+        if (first[b] == INT32_MIN)
+            out.v[b] = '*';
+        else if (last[b] < 0)
+            out.v[b] = '<';
+        else if (last[b] > 9)
+            out.v[b] = '+';
+        else
+            out.v[b] = char('0' + last[b]);
+    }
+    out.v[out.count] = '\0';
+    return out;
+}
+// Per-bin mean of the documented data_volume (dB, rounded); kNoVolume when no valid record.
+constexpr int16_t kNoVolume = INT16_MIN;
+struct VolumeTrace {
+    size_t count = 0;
+    std::array<int16_t, Bins::kMax> db{};
+};
+inline VolumeTrace ExtractVolume(const FetchRing& ring, int64_t t_end_us, size_t bins,
+                                 int64_t bin_us) {
+    VolumeTrace out;
+    out.count = std::min(bins, Bins::kMax);
+    const int64_t t_begin = t_end_us - int64_t(out.count) * bin_us;
+    std::array<int64_t, Bins::kMax> sum{};
+    std::array<uint16_t, Bins::kMax> n{};
+    const uint32_t head = ring.Head();
+    const uint32_t span = uint32_t(std::min<size_t>(FetchRing::kCapacity, head));
+    for (uint32_t i = head - span; i != head; ++i) {
+        FetchRing::Record r;
+        if (ring.Read(i, r) != FetchRing::Got::Ok)
+            continue;
+        const FetchRecord f = UnpackFetch(r);
+        if (f.t_us < t_begin || f.t_us >= t_end_us || f.volume_cdb == kVolumeInvalid)
+            continue;
+        const size_t b = size_t((f.t_us - t_begin) / bin_us);
+        sum[b] += f.volume_cdb;
+        ++n[b];
+    }
+    for (size_t b = 0; b < out.count; ++b)
+        out.db[b] = n[b] ? int16_t(std::clamp<int64_t>(
+                               (sum[b] / n[b] + (sum[b] >= 0 ? 50 : -50)) / 100, -32767, 32767))
+                         : kNoVolume;
+    return out;
+}
+// Bitmask of the device states entered in [from, to) (bit = state), from kState events.
+inline uint32_t StatesEntered(const EventRing& ring, int64_t from_us, int64_t to_us) {
+    uint32_t mask = 0;
+    const uint32_t head = ring.Head();
+    const uint32_t span = uint32_t(std::min<size_t>(EventRing::kCapacity, head));
+    for (uint32_t i = head - span; i != head; ++i) {
+        EventRing::Record r;
+        if (ring.Read(i, r) != EventRing::Got::Ok)
+            continue;
+        const Event e = UnpackEvent(r);
+        if (e.kind == kState && e.t_us >= from_us && e.t_us < to_us && e.aux16 < 32)
+            mask |= 1u << e.aux16;
+    }
+    return mask;
+}
+
 // ------------------------------------------------------------------ shared state
 constexpr size_t kSnapshotLength = 2048;  // >= DelaySamplesNeeded for the configured lags
 constexpr size_t kMaxLags = 1025;         // max_lag - min_lag + 1 (Kconfig ranges)
@@ -608,6 +927,7 @@ struct Buffers {
     FrameRing frames;
     UplinkRing uplink;
     EventRing events;
+    FetchRing fetches;
     Snapshot<kSnapshotLength> snapshot;
     std::array<float, kMaxLags> correlation{};        // reporter scratch
     std::array<int16_t, 2 * kSnapshotLength> work{};  // reporter: pre-emphasized copies
@@ -618,6 +938,8 @@ struct Counters {
     std::atomic<uint32_t> block_hook_max_us{0}, block_hook_sum_us{0}, block_hook_n{0};
     std::atomic<uint32_t> uplink_hook_max_us{0}, uplink_hook_sum_us{0}, uplink_hook_n{0};
     std::atomic<uint32_t> not_ready{0};  // producer calls before the buffers existed
+    std::atomic<uint32_t> afe_epoch{0};  // r3: incremented when an AFE instance is created
+    std::atomic<uint32_t> fetch_hook_max_us{0}, fetch_hook_sum_us{0}, fetch_hook_n{0};
 };
 inline void RecordCost(std::atomic<uint32_t>& max, std::atomic<uint32_t>& sum,
                        std::atomic<uint32_t>& n, uint32_t us) {
@@ -651,6 +973,38 @@ inline void OnUplink(const int16_t* pcm, size_t n, int64_t t_us) {
     for (size_t i = 0; i < n; ++i)
         s += uint64_t(int32_t(pcm[i]) * pcm[i]);
     b->uplink.Push({Lo(t_us), Hi(t_us), MeanSquare(s, uint32_t(n)), uint32_t(n)});
+}
+// r3, audio_afe (HandleVoiceResult): energy of the AFE output samples (`n` int16, read only,
+// not kept) and the documented scalar fields of the fetch result.
+inline void OnFetch(int64_t t_us, const int16_t* out, size_t n, int trigger_channel,
+                    float data_volume, bool raw_present, int raw_channels, int vad_state) {
+    Buffers* b = g_buffers.load(std::memory_order_acquire);
+    if (!b) {
+        g_counters.not_ready.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    FetchRecord f;
+    f.t_us = t_us;
+    if (out != nullptr && n > 0) {
+        uint64_t s = 0;
+        for (size_t i = 0; i < n; ++i)
+            s += uint64_t(int32_t(out[i]) * out[i]);
+        f.out_mean_square = MeanSquare(s, uint32_t(n));
+    } else {
+        f.no_data = true;
+    }
+    f.trigger = trigger_channel;
+    f.volume_cdb = VolumeToCentiDb(data_volume);
+    f.raw_present = raw_present;
+    f.raw_channels = uint32_t(std::clamp(raw_channels, 0, 255));
+    f.vad = uint32_t(std::clamp(vad_state, 0, 255));
+    b->fetches.Push(Pack(f));
+}
+// r3: a new AFE instance exists (any task). The epoch also marks the next onset as the first
+// one of that instance.
+inline void OnAfeCreated(int64_t t_us) {
+    const uint32_t epoch = g_counters.afe_epoch.fetch_add(1, std::memory_order_relaxed) + 1;
+    RecordEvent(t_us, kAfeCreated, 0, epoch);
 }
 
 }  // namespace bargein

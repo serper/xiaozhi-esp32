@@ -112,6 +112,7 @@ private:
     // audio_input only: 100 ms energy frames and the delay snapshot (bargein_diag.h).
     void BargeinBlock(uint32_t ref_missing);
     bargein::FrameAggregator bargein_frames_;
+    bargein::OnsetDetector bargein_onsets_;  // r3
     bool bargein_gap_ = false;
 #endif
 };

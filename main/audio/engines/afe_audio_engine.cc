@@ -302,6 +302,9 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
         afe_iface_ = nullptr;
         return false;
     }
+#if CONFIG_SPUC_BARGEIN_DIAG
+    bargein::OnAfeCreated(esp_timer_get_time());  // r3: marks the next playback onset
+#endif
     ESP_LOGI(TAG, "AFE geometry feed=%d x %d fetch=%d x %d",
              afe_iface_->get_feed_chunksize(afe_data_), afe_iface_->get_feed_channel_num(afe_data_),
              afe_iface_->get_fetch_chunksize(afe_data_),
@@ -1015,6 +1018,17 @@ void AfeAudioEngine::HandleVoiceResult(const afe_fetch_result_t* result) {
             bargein_vad = int(result->vad_state);
             bargein::RecordEvent(esp_timer_get_time(), bargein::kVad, uint16_t(bargein_vad));
         }
+        // r3: energy of the AFE output and documented scalar fields; read only. raw_data is
+        // not dereferenced (size, layout and stage undocumented).
+        const int64_t bargein_start = esp_timer_get_time();
+        bargein::OnFetch(bargein_start, result->data,
+                         result->data_size > 0 ? size_t(result->data_size) / sizeof(int16_t) : 0,
+                         result->trigger_channel_id, result->data_volume,
+                         result->raw_data != nullptr, result->raw_data_channels,
+                         int(result->vad_state));
+        auto& g = bargein::g_counters;
+        bargein::RecordCost(g.fetch_hook_max_us, g.fetch_hook_sum_us, g.fetch_hook_n,
+                            uint32_t(esp_timer_get_time() - bargein_start));
     }
 #endif
     if (vad_state_change_callback_) {

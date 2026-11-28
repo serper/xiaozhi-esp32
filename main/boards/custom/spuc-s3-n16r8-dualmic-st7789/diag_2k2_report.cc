@@ -228,6 +228,11 @@ uint32_t xc_gated = 0, xc_late = 0, xc_requests = 0, xc_cancels = 0;
 uint32_t arm_mean_square = 0;
 int last_state = -1;  // from kState events, in ring order
 bargein::VadAccumulator vad;
+// r3: playback onsets
+constexpr size_t kMaxOnsetDumpsPerReport = 2;
+bargein::OnsetClassifier onset_classifier;
+bargein::PendingOnsets pending_onsets;
+uint32_t onsets_seen = 0, onsets_dumped = 0, onsets_late = 0;
 bargein::DelayConfig delay_config() {
     bargein::DelayConfig c;
     c.min_lag = CONFIG_SPUC_BARGEIN_DIAG_MIN_LAG;
@@ -329,8 +334,14 @@ __attribute__((noinline)) void Events(bargein::Buffers& b) {
             vad.OnEvent(e.t_us, e.aux16 != 0);
             continue;
         }
-        if (e.kind == bargein::kState)
+        if (e.kind == bargein::kState) {
             last_state = e.aux16;
+            onset_classifier.OnState(e.t_us, e.aux16);
+        }
+        if (e.kind == bargein::kPlayOnset) {
+            ++onsets_seen;
+            pending_onsets.Add(onset_classifier.Classify(e));  // bounded; drops are counted
+        }
         Begin("bi-ev");
         Put(" t=%lld k=%u a=%u b=%lu", (long long)e.t_us, unsigned(e.kind), unsigned(e.aux16),
             UL(e.aux32));
@@ -347,6 +358,89 @@ void PutMic(const char* key, const bargein::MicStats& s, int c) {
         bargein::DbFs10d(s.ac[c]), bargein::DbFs10d(s.ac_min[c]));
 }
 
+// r3: one channel of an onset window, in dBFS per 100 ms bin ('na' = no record).
+void PutOnsetBins(const char* ch, int64_t t, const bargein::Bins& bins) {
+    Begin("bi-on");
+    Put(" t=%lld ch=%s lost=%lu v=", (long long)t, ch, UL(bins.lost));
+    for (size_t i = 0; i < bins.count; ++i) {
+        if (bins.present[i])
+            Put("%s%d", i ? "," : "", (bargein::DbFs10(bins.mean_square[i]) - 5) / 10);
+        else
+            Put("%sna", i ? "," : "");
+    }
+    Flush();
+}
+
+// r3: the 0.5 s before and 1.5 s after a playback onset, from the rings (acquisition time for
+// m1/m2/rf, fetch time for the AFE output, send time for the uplink). One channel at a time.
+__attribute__((noinline)) void DumpOnset(bargein::Buffers& b, const bargein::OnsetInfo& o,
+                                         int64_t now) {
+    using namespace bargein;
+    const int64_t t = o.e.t_us, end = OnsetWindowEnd(t);
+    const bool late = now - (t - kOnsetPreUs) > kOnsetRetentionUs;
+    onsets_late += late;
+    ++onsets_dumped;
+    Begin("bi-on");
+    Put(" t=%lld cls=%s sil=%ld afe=%u first_afe=%u never=%u sess=%lu turn=%lu turn_dt=%ld st=%d "
+        "chg=%lx age=%lu late=%d",
+        (long long)t, OnsetClassName(o.cls), o.e.aux32 == kOnsetNeverActive ? -1L : long(o.e.aux32),
+        unsigned(o.e.aux16 & 0xFF), unsigned((o.e.aux16 >> 8) & 1), unsigned((o.e.aux16 >> 9) & 1),
+        UL(o.session), UL(o.turn), long(o.turn_dt_ms), o.state,
+        UL(StatesEntered(b.events, t - kOnsetPreUs, end)), UL((now - t) / 1000), late ? 1 : 0);
+    Flush();
+    auto ft = [](const FrameRing::Record& r) { return Join(r[0], r[1]); };
+    PutOnsetBins("m1ac", t,
+                 ExtractBins(b.frames, end, kOnsetBins, kOnsetBinUs, ft,
+                             [](const FrameRing::Record& r) { return FrameAc(r, 0); }));
+    PutOnsetBins("m2ac", t,
+                 ExtractBins(b.frames, end, kOnsetBins, kOnsetBinUs, ft,
+                             [](const FrameRing::Record& r) { return FrameAc(r, 1); }));
+    PutOnsetBins("rf", t,
+                 ExtractBins(b.frames, end, kOnsetBins, kOnsetBinUs, ft,
+                             [](const FrameRing::Record& r) { return r[4]; }));
+    PutOnsetBins("out", t,
+                 ExtractBins(
+                     b.fetches, end, kOnsetBins, kOnsetBinUs,
+                     [](const FetchRing::Record& r) { return Join(r[0], r[1]); },
+                     [](const FetchRing::Record& r) { return r[2]; }));
+    PutOnsetBins("up", t,
+                 ExtractBins(
+                     b.uplink, end, kOnsetBins, kOnsetBinUs,
+                     [](const UplinkRing::Record& r) { return Join(r[0], r[1]); },
+                     [](const UplinkRing::Record& r) { return r[2]; }));
+    {
+        const auto vol = ExtractVolume(b.fetches, end, kOnsetBins, kOnsetBinUs);
+        Begin("bi-on");
+        Put(" t=%lld ch=vol v=", (long long)t);
+        for (size_t i = 0; i < vol.count; ++i) {
+            if (vol.db[i] == kNoVolume)
+                Put("%sna", i ? "," : "");
+            else
+                Put("%s%d", i ? "," : "", int(vol.db[i]));
+        }
+        Flush();
+    }
+    {
+        const auto tr = ExtractTrigger(b.fetches, end, kOnsetBins, kOnsetBinUs);
+        Begin("bi-on");
+        Put(" t=%lld ch=trig chg=%lu v=%s", (long long)t, UL(tr.changes), tr.v.data());
+        Flush();
+    }
+    {
+        const auto vt = ExtractVad(b.events, end, kOnsetBins, kOnsetBinUs);
+        Begin("bi-on");
+        Put(" t=%lld ch=vad v=%s", (long long)t, vt.v.data());
+        Flush();
+    }
+}
+
+// Dumps at most kMaxOnsetDumpsPerReport mature onsets; the rest wait (bounded queue).
+__attribute__((noinline)) void DueOnsets(bargein::Buffers& b, int64_t now) {
+    bargein::OnsetInfo o;
+    for (size_t i = 0; i < kMaxOnsetDumpsPerReport && pending_onsets.PopDue(now, o); ++i)
+        DumpOnset(b, o, now);
+}
+
 void Report(int64_t window_start_us) {
     auto* b = bargein::g_buffers.load(std::memory_order_acquire);
     if (b == nullptr)
@@ -357,6 +451,7 @@ void Report(int64_t window_start_us) {
     auto& g = bargein::g_counters;
     const uint32_t fh = b->frames.Head(), uh = b->uplink.Head(), eh = b->events.Head();
     Events(*b);  // first: feeds the VAD aggregate and the state used by the snapshot policy
+    DueOnsets(*b, start);
     auto ft = [](const bargein::FrameRing::Record& r) { return bargein::Join(r[0], r[1]); };
     auto ut = [](const bargein::UplinkRing::Record& r) { return bargein::Join(r[0], r[1]); };
     const long m1 = WindowDb10(b->frames, window_start_us, start, ft,
@@ -380,6 +475,16 @@ void Report(int64_t window_start_us) {
     Put(" vad=%lu/%lu/%d st=%d", UL(vad_rises), UL(vad_on_ms), vad.on() ? 1 : 0, last_state);
     Put(" hook_us blk=%lu/%lu upl=%lu/%lu", UL(TakeMax(g.block_hook_max_us)), UL(bn ? bs / bn : 0),
         UL(TakeMax(g.uplink_hook_max_us)), UL(un ? us / un : 0));
+    {
+        const uint32_t fn = g.fetch_hook_n.exchange(0, std::memory_order_relaxed);
+        const uint32_t fs = g.fetch_hook_sum_us.exchange(0, std::memory_order_relaxed);
+        Put(" fch=%lu/%lu", UL(TakeMax(g.fetch_hook_max_us)), UL(fn ? fs / fn : 0));
+    }
+    // r3 onsets: seen/dumped/late, waiting, dropped per class (afe/session/turn/resume)
+    Put(" on=%lu/%lu/%lu q=%u drop=%lu/%lu/%lu/%lu", UL(onsets_seen), UL(onsets_dumped),
+        UL(onsets_late), unsigned(pending_onsets.size()), UL(pending_onsets.dropped(0)),
+        UL(pending_onsets.dropped(1)), UL(pending_onsets.dropped(2)),
+        UL(pending_onsets.dropped(3)));
     Flush();
     frames_seen = fh;
     uplink_seen = uh;
@@ -446,10 +551,11 @@ void Start() {
     bargein::g_buffers.store(new (mem) bargein::Buffers(), std::memory_order_release);
     const auto c = delay_config();
     ESP_LOGI(kTag,
-             "bargein diag r2: %u B in PSRAM, lags %d..%d, window %u, guard %d, preemphasis "
-             "q15=%d, arm %d dB10, late skip %lu ms",
+             "bargein diag r3: %u B in PSRAM, lags %d..%d, window %u, guard %d, preemphasis "
+             "q15=%d, arm %d dB10, late skip %lu ms, onset >= %lu ms silence, window -%lu/+%lu ms",
              unsigned(sizeof(bargein::Buffers)), c.min_lag, c.max_lag, unsigned(c.window), c.guard,
-             c.preemphasis_q15, kArmDb10, UL(kLateSkipMs));
+             c.preemphasis_q15, kArmDb10, UL(kLateSkipMs), UL(bargein::kOnsetMinSilenceUs / 1000),
+             UL(bargein::kOnsetPreUs / 1000), UL(bargein::kOnsetPostUs / 1000));
 }
 }  // namespace bi
 #endif

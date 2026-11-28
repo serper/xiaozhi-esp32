@@ -182,6 +182,34 @@ class BargeinContractTests(unittest.TestCase):
         # pinning is an opt-in evaluation option
         self.assertIn("#if CONFIG_SPUC_BARGEIN_DIAG_REPORTER_CORE1", report)
 
+    def test_revision3_onset_instrumentation_is_read_only_and_bounded(self):
+        engine = (ROOT / "main/audio/engines/afe_audio_engine.cc").read_text()
+        hv = engine[engine.index("void AfeAudioEngine::HandleVoiceResult"):]
+        hv = hv[:hv.index("\n}\n")]
+        block = hv[hv.index("#if CONFIG_SPUC_BARGEIN_DIAG"):hv.index("#endif")]
+        self.assertIn("bargein::OnFetch(", block)
+        # raw_data is only tested for presence, never dereferenced or passed on
+        self.assertIn("result->raw_data != nullptr", block)
+        self.assertNotRegex(block, r"result->raw_data\s*\[|\*\s*result->raw_data|result->raw_data\s*,")
+        self.assertNotRegex(block, r"result->\w+\s*=[^=]")  # the fetch result is never written
+        self.assertIn("void AfeAudioEngine::HandleVoiceResult(const afe_fetch_result_t* result)", engine)
+        # the AFE creation mark follows a successful create and geometry check
+        create = engine[engine.index("create_from_config(afe_config)"):engine.index("AFE geometry feed=")]
+        self.assertIn("bargein::OnAfeCreated(esp_timer_get_time());", create)
+        self.assertLess(create.index("AFE feed/fetch geometry differs"), create.index("OnAfeCreated"))
+        header = HEADER.read_text()
+        self.assertIn("inline void OnFetch(int64_t t_us, const int16_t* out", header)
+        codec = (BOARD / "dual_mic_i2s_audio_codec.cc").read_text()
+        hook = codec[codec.index("void DualMicI2sAudioCodec::BargeinBlock"):]
+        hook = hook[:hook.index("\n}\n")]
+        self.assertIn("bargein_onsets_.Update(", hook)
+        self.assertIn("bargein::kPlayOnset", hook)
+        report = (BOARD / "diag_2k2_report.cc").read_text()
+        bi = report[report.index("namespace bi {"):report.index("}  // namespace bi")]
+        self.assertIn("i < kMaxOnsetDumpsPerReport && pending_onsets.PopDue(now, o)", bi)
+        self.assertIn("pending_onsets.Add(onset_classifier.Classify(e))", bi)
+        self.assertIn("kCapacity = 4", header)
+
     def test_no_text_or_pcm_is_recorded(self):
         app = (ROOT / "main/application.cc").read_text()
         for m in re.finditer(r"#if CONFIG_SPUC_BARGEIN_DIAG\n(.*?)#endif", app, re.S):

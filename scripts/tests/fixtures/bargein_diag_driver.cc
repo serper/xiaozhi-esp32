@@ -547,6 +547,248 @@ static void TestVad() {
     std::printf("vad: ok\n");
 }
 
+// ---------------------------------------------------------------- revision 3
+static void TestOnsetDetector() {
+    static_assert(kOnsetActiveMeanSquare == 107374);
+    assert(std::abs(DbFs10(kOnsetActiveMeanSquare) + 400) <= 1);
+    OnsetDetector d;
+    const uint32_t loud = kOnsetActiveMeanSquare, quiet = kOnsetActiveMeanSquare - 1;
+    int64_t t = 1000000;
+    auto block = [&](uint32_t ref, uint32_t epoch) {
+        const auto o = d.Update(t, t + 10000, ref, epoch);
+        t += 10000;
+        return o;
+    };
+    // insufficient signal never fires
+    for (int i = 0; i < 100; ++i)
+        assert(!block(quiet, 0).fired);
+    // first active block since the codec started (before any AFE): never_active, no AFE flag
+    auto o = block(loud, 0);
+    assert(o.fired && o.never_active && o.silence_ms == kOnsetNeverActive && !o.first_since_afe);
+    assert(o.t_us == t - 10000);
+    for (int i = 0; i < 50; ++i)
+        assert(!block(loud, 0).fired);  // continuous playback: no new onset
+    // AFE created: the next active block is "first since AFE", even without a pause
+    o = block(loud, 1);
+    assert(o.fired && o.first_since_afe && !o.never_active && o.silence_ms == 0 &&
+           o.afe_epoch == 1);
+    assert((o.flags() & 0xFF) == 1 && (o.flags() & 0x100) && !(o.flags() & 0x200));
+    // short pause (290 ms): resumption not detected; >= 300 ms: detected with its length
+    for (int i = 0; i < 29; ++i)
+        block(quiet, 1);
+    assert(!block(loud, 1).fired);
+    for (int i = 0; i < 30; ++i)
+        block(quiet, 1);
+    o = block(loud, 1);
+    assert(o.fired && !o.first_since_afe && o.silence_ms == 300);
+    // long pause (45 min of reference silence) is reported in ms
+    t += int64_t(45) * 60 * 1000000;
+    o = block(loud, 1);
+    assert(o.fired && o.silence_ms >= 45u * 60 * 1000 && o.silence_ms < 45u * 60 * 1000 + 400);
+    // a second AFE instance marks the next onset again
+    for (int i = 0; i < 40; ++i)
+        block(quiet, 2);
+    o = block(loud, 2);
+    assert(o.fired && o.first_since_afe && o.afe_epoch == 2);
+    std::printf("onset detector: ok\n");
+}
+
+static Event OnsetEvent(int64_t t, bool first_afe, uint32_t silence_ms = 1000) {
+    return {t, kPlayOnset, PackOnsetFlags(1, first_afe, false), silence_ms};
+}
+
+static void TestOnsetClassifier() {
+    OnsetClassifier c;
+    c.OnState(1000000, 3);  // idle
+    c.OnState(2000000, 4);  // connecting: session 1
+    c.OnState(3000000, 5);
+    c.OnState(4000000, 6);  // speaking: turn 1
+    auto o = c.Classify(OnsetEvent(9000000, true));
+    assert(o.cls == kAfeFirst && o.session == 1 && o.turn == 1 && o.turn_dt_ms == 5000 &&
+           o.state == 6);
+    o = c.Classify(OnsetEvent(9500000, false));
+    assert(o.cls == kResume);
+    c.OnState(10000000, 5);
+    c.OnState(11000000, 6);  // turn 2
+    o = c.Classify(OnsetEvent(12000000, false));
+    assert(o.cls == kTurnFirst && o.turn == 2 && o.turn_dt_ms == 1000);
+    assert(c.Classify(OnsetEvent(12500000, false)).cls == kResume);
+    c.OnState(20000000, 3);  // idle: session over
+    c.OnState(21000000, 5);  // listening straight from idle: session 2
+    c.OnState(22000000, 6);
+    o = c.Classify(OnsetEvent(23000000, false));
+    assert(o.cls == kSessionFirst && o.session == 2 && o.turn == 3);
+    // Listening <-> Speaking inside a session does not open a new session
+    c.OnState(24000000, 5);
+    c.OnState(25000000, 6);
+    assert(c.Classify(OnsetEvent(26000000, false)).cls == kTurnFirst);
+    // an onset outside Speaking (e.g. a notification) still gets a class and its state
+    c.OnState(27000000, 5);
+    o = c.Classify(OnsetEvent(28000000, false));
+    assert(o.cls == kResume && o.state == 5);
+    assert(std::string(OnsetClassName(kAfeFirst)) == "afe" &&
+           std::string(OnsetClassName(kResume)) == "resume");
+    std::printf("onset classifier: ok\n");
+}
+
+static void TestPendingOnsets() {
+    PendingOnsets q;
+    auto info = [](int64_t t, uint8_t cls) {
+        OnsetInfo o;
+        o.e = OnsetEvent(t, cls == kAfeFirst);
+        o.cls = cls;
+        return o;
+    };
+    for (int i = 0; i < 4; ++i)
+        assert(q.Add(info(1000000 * (i + 1), kResume)));
+    assert(q.size() == 4);
+    assert(!q.Add(info(9000000, kResume)) && q.dropped(kResume) == 1);  // full: resume dropped
+    assert(q.Add(info(9500000, kTurnFirst)));                           // replaces oldest resume
+    assert(q.size() == 4 && q.dropped(kResume) == 2);
+    OnsetInfo out;
+    // not mature before t + post + settle (oldest remaining is t = 2 s)
+    assert(!q.PopDue(2000000 + kOnsetPostUs + kOnsetSettleUs - 1, out));
+    assert(q.PopDue(2000000 + kOnsetPostUs + kOnsetSettleUs, out) && out.e.t_us == 2000000);
+    PendingOnsets r;
+    r.Add(info(5000000, kSessionFirst));
+    assert(!r.PopDue(5000000 + kOnsetPostUs + kOnsetSettleUs - 1, out));
+    assert(r.PopDue(5000000 + kOnsetPostUs + kOnsetSettleUs, out) && out.cls == kSessionFirst);
+    assert(r.size() == 0 && !r.PopDue(INT64_MAX / 2, out));
+    // full of non-resume entries: a new non-resume one is dropped and counted in its class
+    PendingOnsets s;
+    for (int i = 0; i < 4; ++i)
+        s.Add(info(1000000 * (i + 1), kTurnFirst));
+    assert(!s.Add(info(9000000, kAfeFirst)) && s.dropped(kAfeFirst) == 1 && s.size() == 4);
+    // oldest due first
+    assert(s.PopDue(100000000, out) && out.e.t_us == 1000000);
+    // retention: the rings outlive the dump deadline
+    static_assert(kOnsetRetentionUs < int64_t(FrameRing::kCapacity) * 100000);
+    static_assert(kOnsetRetentionUs < int64_t(FetchRing::kCapacity) * 32000);
+    static_assert(kOnsetRetentionUs < int64_t(UplinkRing::kCapacity) * 60000);
+    std::printf("pending onsets: ok\n");
+}
+
+static void TestOnsetWindow() {
+    auto buffers = std::make_unique<Buffers>();
+    Buffers& b = *buffers;
+    // 100 ms frames ending at k*100 ms: mic1 = DC 10 + AC amplitude k, mic2 = 0, ref = k*1000
+    for (uint32_t k = 1; k <= 140; ++k) {
+        Frame f;
+        f.end_us = int64_t(k) * 100000;
+        f.blocks = 10;
+        f.mic1 = 100 + k * k;
+        f.sum1 = 1600 * 10;
+        f.ref = k * 1000;
+        b.frames.Push(Pack(f));
+    }
+    // fetches every 32 ms from 0: output energy 5000, trigger 0 then 1 from 10.2 s, volume -30 dB
+    for (int64_t t = 0; t < 14000000; t += 32000) {
+        FetchRecord r;
+        r.t_us = t;
+        r.out_mean_square = 5000;
+        r.trigger = t >= 10200000 ? 1 : 0;
+        r.volume_cdb = -3000;
+        b.fetches.Push(Pack(r));
+    }
+    const int64_t onset = 10000000, end = OnsetWindowEnd(onset);
+    auto ft = [](const FrameRing::Record& r) { return Join(r[0], r[1]); };
+    const auto ac = ExtractBins(b.frames, end, kOnsetBins, kOnsetBinUs, ft,
+                                [](const FrameRing::Record& r) { return FrameAc(r, 0); });
+    assert(ac.count == 20 && ac.lost == 0);
+    // bin i covers [9.5 s + i*100 ms, ...): holds the frame ending at 9.5 s + i*100 ms
+    for (size_t i = 0; i < 20; ++i) {
+        const uint32_t k = uint32_t(95 + i);
+        assert(ac.present[i] == 1 && ac.mean_square[i] == k * k);  // DC removed
+    }
+    const auto rf = ExtractBins(b.frames, end, kOnsetBins, kOnsetBinUs, ft,
+                                [](const FrameRing::Record& r) { return r[4]; });
+    assert(rf.mean_square[5] == 100u * 1000);  // the onset bin
+    const auto out = ExtractBins(
+        b.fetches, end, kOnsetBins, kOnsetBinUs,
+        [](const FetchRing::Record& r) { return Join(r[0], r[1]); },
+        [](const FetchRing::Record& r) { return r[2]; });
+    for (size_t i = 0; i < 20; ++i)
+        assert(out.present[i] >= 3 && out.present[i] <= 4 && out.mean_square[i] == 5000);
+    const auto tr = ExtractTrigger(b.fetches, end, kOnsetBins, kOnsetBinUs);
+    assert(tr.changes == 1 &&
+           std::string(tr.v.data()) == std::string(7, '0') + "1" + std::string(12, '1'));
+    const auto vol = ExtractVolume(b.fetches, end, kOnsetBins, kOnsetBinUs);
+    for (size_t i = 0; i < 20; ++i)
+        assert(vol.db[i] == -30);
+    // a change of trigger inside a bin is marked
+    FetchRing x;
+    for (int i = 0; i < 3; ++i) {
+        FetchRecord r;
+        r.t_us = 10000000 + i * 30000;
+        r.trigger = i == 1 ? 2 : 0;
+        x.Push(Pack(r));
+    }
+    assert(ExtractTrigger(x, end, kOnsetBins, kOnsetBinUs).v[5] == '*');
+    // session change inside the window: Speaking -> Listening -> Idle at 10.8 / 11.0 s
+    b.events.PushShared(Pack(Event{9000000, kState, 6, 0}));
+    b.events.PushShared(Pack(Event{10800000, kState, 5, 0}));
+    b.events.PushShared(Pack(Event{11000000, kState, 3, 0}));
+    b.events.PushShared(Pack(Event{12000000, kState, 4, 0}));  // after the window
+    assert(StatesEntered(b.events, onset - kOnsetPreUs, end) == ((1u << 5) | (1u << 3)));
+    // reporter far too late: the frames of the window were overwritten -> absent, counted lost
+    for (uint32_t k = 141; k <= 400; ++k) {
+        Frame f;
+        f.end_us = int64_t(k) * 100000;
+        f.blocks = 10;
+        b.frames.Push(Pack(f));
+    }
+    const auto gone = ExtractBins(b.frames, end, kOnsetBins, kOnsetBinUs, ft,
+                                  [](const FrameRing::Record& r) { return r[4]; });
+    for (size_t i = 0; i < 20; ++i)
+        assert(gone.present[i] == 0);
+    std::printf("onset window: ok\n");
+}
+
+static void TestFetchRecords() {
+    FetchRecord f;
+    f.t_us = -5;
+    f.out_mean_square = 123;
+    f.trigger = -1;
+    f.volume_cdb = VolumeToCentiDb(-42.345f);
+    f.raw_channels = 2;
+    f.raw_present = true;
+    f.vad = 1;
+    const auto u = UnpackFetch(Pack(f));
+    assert(u.t_us == -5 && u.out_mean_square == 123 && u.trigger == -1 && u.volume_cdb == -4235);
+    assert(u.raw_channels == 2 && u.raw_present && !u.no_data && u.vad == 1);
+    assert(VolumeToCentiDb(std::nanf("")) == kVolumeInvalid);
+    assert(VolumeToCentiDb(INFINITY) == kVolumeInvalid);
+    auto buffers = std::make_unique<Buffers>();
+    g_buffers.store(buffers.get());
+    std::vector<int16_t> pcm(512, 100);
+    OnFetch(1000, pcm.data(), pcm.size(), 0, -20.0f, false, 0, 0);
+    OnFetch(2000, nullptr, 0, 1, std::nanf(""), true, 999, 300);
+    FetchRing::Record r;
+    assert(buffers->fetches.Head() == 2 && buffers->fetches.Read(0, r) == FetchRing::Got::Ok);
+    auto a = UnpackFetch(r);
+    assert(a.out_mean_square == 10000 && a.volume_cdb == -2000 && !a.no_data);
+    buffers->fetches.Read(1, r);
+    a = UnpackFetch(r);
+    assert(a.no_data && a.out_mean_square == 0 && a.volume_cdb == kVolumeInvalid && a.raw_present &&
+           a.raw_channels == 255 && a.vad == 255);
+    // the input samples are never modified
+    for (int16_t v : pcm)
+        assert(v == 100);
+    // AFE creation: epoch and event
+    const uint32_t before = g_counters.afe_epoch.load();
+    OnAfeCreated(3000);
+    assert(g_counters.afe_epoch.load() == before + 1);
+    EventRing::Record er;
+    assert(buffers->events.Read(buffers->events.Head() - 1, er) == EventRing::Got::Ok);
+    const auto e = UnpackEvent(er);
+    assert(e.kind == kAfeCreated && e.aux32 == before + 1 && e.t_us == 3000);
+    g_buffers.store(nullptr);
+    const uint32_t nr = g_counters.not_ready.load();
+    OnFetch(1, pcm.data(), pcm.size(), 0, 0, false, 0, 0);
+    assert(g_counters.not_ready.load() == nr + 1);
+    std::printf("fetch records: ok\n");
+}
+
 int main() {
     TestEnergyAndDb();
     TestAggregatorFlags();
@@ -561,5 +803,10 @@ int main() {
     TestRevisionOnVoicedSignal();
     TestArmedSnapshot();
     TestVad();
+    TestOnsetDetector();
+    TestOnsetClassifier();
+    TestPendingOnsets();
+    TestOnsetWindow();
+    TestFetchRecords();
     std::printf("bargein diag: all ok\n");
 }
