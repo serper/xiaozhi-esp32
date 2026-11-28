@@ -949,6 +949,16 @@ inline void RecordCost(std::atomic<uint32_t>& max, std::atomic<uint32_t>& sum,
     while (us > cur && !max.compare_exchange_weak(cur, us, std::memory_order_relaxed)) {
     }
 }
+// Single producer (one task); the reporter only exchanges the values. No compare-exchange:
+// a maximum written between the reporter's exchange and this store is kept for the next
+// window at worst.
+inline void RecordCostSingle(std::atomic<uint32_t>& max, std::atomic<uint32_t>& sum,
+                             std::atomic<uint32_t>& n, uint32_t us) {
+    sum.fetch_add(us, std::memory_order_relaxed);
+    n.fetch_add(1, std::memory_order_relaxed);
+    if (us > max.load(std::memory_order_relaxed))
+        max.store(us, std::memory_order_relaxed);
+}
 
 inline std::atomic<Buffers*> g_buffers{nullptr};  // allocated once (PSRAM) by the reporter
 inline Counters g_counters;

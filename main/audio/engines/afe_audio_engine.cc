@@ -1027,8 +1027,8 @@ void AfeAudioEngine::HandleVoiceResult(const afe_fetch_result_t* result) {
                          result->raw_data != nullptr, result->raw_data_channels,
                          int(result->vad_state));
         auto& g = bargein::g_counters;
-        bargein::RecordCost(g.fetch_hook_max_us, g.fetch_hook_sum_us, g.fetch_hook_n,
-                            uint32_t(esp_timer_get_time() - bargein_start));
+        bargein::RecordCostSingle(g.fetch_hook_max_us, g.fetch_hook_sum_us, g.fetch_hook_n,
+                                  uint32_t(esp_timer_get_time() - bargein_start));
     }
 #endif
     if (vad_state_change_callback_) {
