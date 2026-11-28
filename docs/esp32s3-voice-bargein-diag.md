@@ -285,6 +285,10 @@ un `tts stop` o un `stt` en los 3 s siguientes. Código en `fa50fed` y `74c6d1d`
 `CONFIG_SPUC_BARGEIN_DIAG`. No cambian el PCM, AEC, SE/BSS, VAD, WakeNet, Opus, EPWT60, el
 volumen ni el uplink.
 
+> **Rectificado (ver 9.7).** Se conserva el texto original como registro. El saludo de r2 no
+> fue la primera reproducción acústica desde la creación del AFE: antes sonó el sonido de
+> arranque. La hipótesis de "primera reproducción de la instancia del AFE" queda invalidada.
+
 ### 9.1 Auditoría de los campos de ESP-SR 2.4.7 (`afe_fetch_result_t`)
 
 | Campo | Documentado (cabecera) | Verificado | Uso en r3 |
@@ -410,6 +414,10 @@ Paradas: las de siempre (Tmr Svc < 128 B, D2K2 < 512 B, panic o WDT, tormenta P4
 pérdidas sostenidas de audio, regresión audible).
 
 **A. Primeras reproducciones tras el arranque** (requerirá autorizar reinicios):
+
+> **Superado (ver 9.7).** El comienzo `afe` es siempre el sonido de arranque, no un TTS, y en
+> Idle no hay registros de la salida del AFE. Este protocolo no puede medir lo que pretendía.
+
 - 3 arranques controlados, cada uno con 10 min de reposo y una sesión como en P0.
 - Variable: exceso `out`−`m1ac` y `up`−`m1ac` en los bloques 5–10 del comienzo `afe`,
   frente a los `turn` y `resume` del mismo arranque.
@@ -426,3 +434,35 @@ pérdidas sostenidas de audio, regresión audible).
 | Exceso también en `session` y creciente con `sil` | efecto del reposo sin referencia |
 | `trig` cambia en esos mismos bloques | apoya re-convergencia o selección de SE/BSS |
 | Sin repetición | episodio aislado; la política del servidor queda como explicación más simple |
+
+### 9.7 Rectificación de la hipótesis de la primera reproducción del AFE
+
+Hipótesis original, de la auditoría posterior a la fase D de r2 (registrada en 9 y 9.6): el
+exceso de +13,6 dB del saludo cortado estaría asociado a la primera reproducción desde la
+creación del AFE. El indicio era que los dos primeros TTS de arranque observados (r1 +3,1 dB,
+r2 +13,6 dB) daban los mayores excesos sin voz presente.
+
+**Evidencia nueva (hechos):**
+- Instalación de r3, 28/11/2026: el primer comienzo detectado (`cls=afe`, 6,71 s, a los 0,13 s
+  de crear el AFE) es una reproducción de unos 1,1 s que coincide con el mensaje "Startup wake
+  word hint". No es un TTS.
+- Releyendo las capturas de r1 y r2, en sus arranques también se reprodujo ese mismo audio:
+  - la ventana de 6–11 s tiene una referencia media de −32,0 dBFS en r1 y −33,4 dBFS en r2;
+  - el codec aceptó 17 280 muestras de salida (~1,08 s);
+  - aparece el mismo mensaje de log.
+- Por tanto, el saludo cortado de r2 fue el **primer TTS del arranque**, unos 46 min después del
+  sonido de arranque. **No** fue la primera reproducción acústica del AFE.
+- Además, en Idle el AFE no entrega salida al motor de voz, así que r3 no registra `out`, `up`,
+  `vol` ni `trig` en el comienzo `afe`.
+
+**Estado:**
+- La hipótesis original queda **invalidada**: se basaba en una premisa falsa.
+- La alternativa, que el exceso dependa de un **reposo prolongado sin referencia**, es
+  compatible con el piloto P0 de r3, pero **no está demostrada**:
+  - sesiones con reposo de 15–30 min: 3 de 4 primeros TTS con salida − m1 ≥ 15 dB (+15, +16,
+    +4, +22);
+  - sesiones con reposo de ~30 s: 0 de 4 (−8, +6, +3, +8);
+  - muestra pequeña, con un entorno no controlado y una línea base de salida − m1 de +3..+4 dB.
+- Esta rectificación no aporta evidencia de ninguna causa nueva; solo corrige la premisa.
+- El protocolo A de 9.6 queda superado. El seguimiento se diseña sobre comienzos `session` con
+  reposos cortos y largos alternados, dentro de un mismo arranque.
