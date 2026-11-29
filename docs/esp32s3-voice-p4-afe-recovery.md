@@ -1,7 +1,11 @@
 # SPuC Voice — P4: recuperación experimental de la AFE
 
-**Estado.** Candidata experimental, validada solo offline. No instalada ni probada en hardware.
-La candidata vigente es la revisada en §9 (`f23ca9c`, `fc3d2096…`); `a159c941…` queda retirada.
+**Estado.** **Cerrada funcionalmente** el 29/11/2026 con EPWT60 (`ecc8dcb`, `6ffc3e0c…`), según
+§12. La validación final para release sigue pendiente: es una decisión distinta del cierre
+funcional.
+- Validada offline (§5) y en campo: la imagen `6ffc3e0c…` y las variantes de diagnóstico de
+  barge-in que la contienen.
+- Las secciones 1–9 se escribieron antes de instalarla.
 
 **Rama y base.**
 - Rama `dev/spuc-p4-afe-recovery`, creada desde `2fbc26c`. Es la base de la imagen `expressions-2`
@@ -381,3 +385,82 @@ nueva (`f23ca9c`, `fc3d2096…`) necesita autorización explícita.
   - D2K2 corre en prioridad 0, así que con la CPU saturada los informes se retrasan;
   - cambia el momento de las líneas que usan todas las herramientas de análisis.
 - Pendiente de autorización; no se ha modificado.
+
+## 12. Cierre funcional (aprobado el 29/11/2026; validación de release pendiente)
+
+**Alcance del cierre.** P4 es la cascada de caducidad MMR → hueco → reset → espera (§1). El cierre
+funcional se refiere solo a esa cascada y a la recuperación EPWT60. No incluye la calidad acústica
+(AEC, NLP, SE/BSS, VAD, falsos barge-in), que sigue en un pendiente propio (P5 en
+`docs/esp32s3-voice-pending.md`).
+
+**Evidencia.** Todas las capturas físicas con EPWT60. Script
+`tmp/physical-r3/analysis4/p4_closure.py`, que reutiliza sin cambios
+`expressions-2/tmp/tools/p4_bursts.py`; salida `p4-closure.txt`. Todo fuera de Git.
+
+| Captura | Imagen | Duración | Sesiones | Reproducción continua | Episodios (resets ok/pedidos) | Timeouts | Ventanas en cascada | Bloques/s a la AFE en reproducción | `Tmr Svc` mín. |
+|---|---|---|---|---|---|---|---|---|---|
+| p4 ensayo 1 | `fc3d2096` (pila 2048) | 1796 s | 1 | 89 s | 33 (33/33) | 0 | 0 | 98,7 | **48 B** |
+| p4c | `6ffc3e0c` | 1800 s | 2 | 314 s | 77 (77/77) | 0 | 0 | 98,4 | 1072 B |
+| bi-r1 | `ea3fc87c` | 10 799 s | 3 | 114 s | 32 (32/32) | 0 | 0 | 98,5 | 1072 B |
+| bi-r2 | `6ef54331` | 7617 s | 2 | 169 s | 39 (39/39) | 0 | 0 | 98,6 | 1072 B |
+| bi-r3 boot 1 | `244bb6d1` | 7544 s | 8 | 108 s | 71 (71/71) | 0 | 0 | 97,8 | 1072 B |
+| bi-r3 boot 2 | `244bb6d1` | 11 246 s | 12 | 35 s | 45 (45/45) | 0 | 0 | 96,0 | 1072 B |
+
+- Sin contar el ensayo 1 (pila de 2048 B), con `Tmr Svc` a 3072 B: 39 006 s, 27 sesiones, 740 s
+  de reproducción continua y 264 episodios.
+  - Todos los episodios se confirmaron.
+  - 0 timeouts y 0 ventanas en cascada.
+  - Ninguna serie de ventanas sin feed.
+  - Recuperación máxima 5,9 ms (media 0,55–0,82 ms).
+- 0 panic, WDT, canarios o reinicios no planificados en las seis capturas.
+- Pila libre mínima, constante en las cinco capturas: `Tmr Svc` 1072 B, `audio_afe` 1804 B y
+  `afe_ingress` 1936 B o más.
+- Opus: `encdrop` y `dstale` a 0. `dfull` vale 15–17 en p4c y bi-r1 y 0 en las demás.
+- EPWT60 también recupera paradas fuera de la reproducción. En r3 boot 2, las dos reconexiones
+  MQTT/Wi-Fi coincidieron en el tiempo con un episodio en Idle cada una (unos 18–19 s después),
+  recuperado en ≤ 5,9 ms. No está demostrado que la reconexión los cause. En una de ellas hubo
+  además 15 descartes I²S, que son anteriores a la AFE y que P4 no puede evitar.
+
+**Criterios de §8.**
+
+| Criterio | Estado |
+|---|---|
+| 0 ventanas en cascada | Cumplido en las 6 capturas |
+| `rst_ok == rst_req` | Cumplido (264/264 con pila de 3072 B) |
+| `timeouts = 0` | Cumplido |
+| Sin resets, panics, WDT ni canario | Cumplido con pila de 3072 B. El ensayo 1 se detuvo por margen de `Tmr Svc`; corregido en `ecc8dcb` |
+| Audio, palabra de activación e interrupción por voz sin cambios percibidos | Palabra de activación: 27/27 sesiones abiertas. Los cortes espontáneos se investigan aparte (ver abajo) |
+
+**Separación de la investigación acústica.**
+- Las transiciones `speaking → listening` con un STT ≤ 3 s después y solape textual con el TTS
+  previo ≥ 0,5 ya aparecían en imágenes sin P4: v1.1 2 de 23 transiciones (dos capturas) y
+  `expressions-1` 1 de 22. Fuente: `p4-afe-recovery/tmp/p4/interruptions-*.json`, ya calculado antes, sin textos.
+- En r3 (20 sesiones), ningún primer comienzo de TTS tuvo un episodio P4 en sus primeros 0,6 s,
+  que es la ventana de E0. Hasta +1,5 s hubo 1 episodio en 5 sesiones: una con exceso elevado
+  (boot 2, sesión 1) y cuatro sin él, una de ellas con el residuo más bajo (−11,2 dB). No hay
+  asociación visible entre los episodios y el exceso transitorio.
+- Riesgo de §7 que sigue sin medir: un transitorio de eco residual tras cada reset. Con EPWT60 hay
+  1 reset por episodio (0,2–0,6 resets/s en reproducción).
+
+**Limitaciones.**
+- La imagen exacta `6ffc3e0c` solo tiene 1800 s de captura (p4c). Las demás capturas son variantes
+  con los ganchos de diagnóstico de barge-in. El código P4 es el mismo, pero hay más carga de
+  diagnóstico.
+- La reproducción continua acumulada es de 740 s, con tramos de hasta 45 s. No se ha medido una
+  respuesta continua de varios minutos.
+- P4 elimina la amplificación de la caída, no su causa: la proporción de bloques ≥ 60 ms sigue
+  en 0,28–0,42, frente a 0,11–0,15 en v1.1.
+- Pérdida de WakeNet por el purgado (≤ ~60 ms por episodio): no medida.
+
+**Decisión (aprobada el 29/11/2026).**
+1. P4 queda **cerrada funcionalmente** con EPWT60 (`ecc8dcb`, `6ffc3e0c…`), según la tabla de
+   criterios. Se cierra la cascada y su recuperación.
+2. Lo que queda abierto se registra en `docs/esp32s3-voice-pending.md`:
+   - la saturación original del núcleo 0 y la antigüedad de bloques ≥ 60 ms, ligadas a P1 y a
+     `expressions-2`, siguen abiertas en la entrada de P4 como causa inicial;
+   - las incidencias acústicas, en P5 y P6.
+3. **La validación final para release sigue pendiente** y necesita autorización aparte:
+   - volver a instalar una imagen sin diagnóstico, `6ffc3e0c…` o una release equivalente;
+   - hacer una captura de control con al menos una respuesta continua larga (≥ 2 min).
+   No forma parte del cierre funcional.
+4. El cierre no cambia AEC, NLP, SE/BSS, VAD, EPWT60 ni `AUDIO_REFERENCE_DELAY_US`.

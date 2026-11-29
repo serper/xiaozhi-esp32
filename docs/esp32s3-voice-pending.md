@@ -110,17 +110,69 @@ f3fd9871). Herramientas: `tmp/tools/p4_bursts.py` y `p4_onsets.py`, fuera de Git
     - espera por notificación con límite de tiempo.
   - Por desensamblado, `reset_buffer` de ESP-SR 2.4.7 solo llama a `sr_rb_reset`. No reinicia AEC,
     SE, VAD ni WakeNet.
-- **Fase B, candidata experimental (abierta, sin instalar).**
+- **Fase B, candidata experimental.**
   - Rama `dev/spuc-p4-afe-recovery`, variante `spuc-s3-n16r8-dualmic-st7789-expressions-2-p4`.
   - Primer ensayo físico de `fc3d2096…` (una sesión): 33 episodios, 33/33 resets, 0 tormentas y
     98,7 bloques/s con reproducción continua. Se detuvo porque `Tmr Svc` llegó a 48 B libres de pila.
-  - Candidata vigente `ecc8dcb` / `6ffc3e0c…` (pila de `Tmr Svc` 3072 B), sin instalar.
-  - Pendiente: más sesiones con carga; validación real de AEC, VAD, WakeNet e interrupción por voz.
-  - Investigación de falsos barge-in: variante de diagnóstico `expressions-2-p4-bi`
-    (`docs/esp32s3-voice-bargein-diag.md`). Revisión 1 (`1b84321`, `ea3fc87c…`) instalada y
-    probada en las fases C y D; revisión 2 (`112524d`, `6ef54331…`) instalada y probada en
-    sus fases C y D (estimador agrupado en +35..+41 muestras); revisión 3 (`74c6d1d`,
-    `244bb6d1…`, ventanas de comienzo de reproducción) validada offline, sin instalar.
+  - Candidata `ecc8dcb` / `6ffc3e0c…` (pila de `Tmr Svc` 3072 B), instalada y capturada (p4c), y
+    base de las variantes de diagnóstico de barge-in r1–r3.
   - Opciones Kconfig desactivadas por defecto: E, W, P (60 ms) y T (100 ms).
   - Detalle y resultados en `docs/esp32s3-voice-p4-afe-recovery.md`.
-  - Pendiente: validación física autorizada y controlada.
+- **Estado (29/11/2026): cerrada funcionalmente. Validación de release pendiente.** Ver
+  `docs/esp32s3-voice-p4-afe-recovery.md` §12.
+  - Con pila de 3072 B: 39 006 s capturados, 27 sesiones y 264 episodios, todos confirmados.
+  - 0 timeouts, 0 ventanas en cascada y 0 panics.
+  - **Sigue abierta la causa inicial:** la saturación original del núcleo 0 durante la
+    reproducción, con bloques ≥ 60 ms en una proporción de 0,28–0,42 frente a 0,11–0,15 en v1.1.
+    Está ligada a P1 y a `expressions-2`. EPWT60 elimina la cascada, no esta causa.
+  - **Validación de release pendiente**, con autorización aparte: una imagen sin diagnóstico y una
+    captura de control con al menos una respuesta continua de 2 min o más.
+  - En r3 boot 2 hubo dos episodios en Idle, cada uno unos 18–19 s después de una reconexión
+    Wi-Fi/MQTT. Uno vino con 15 descartes I²S. Ambos se recuperaron en ≤ 5,9 ms. La relación es
+    solo temporal; no está demostrada la causa.
+- Las incidencias acústicas pasan a P5 (exceso transitorio y falsos barge-in) y P6 (incidencia L6).
+
+## P5. Exceso transitorio de la salida del AFE y falsos barge-in
+
+- **Origen.** Cortes espontáneos `speaking → listening` por `tts stop` del servidor, con sospecha
+  de eco. Ya aparecían en v1.1 y `expressions-1`, antes de P4.
+- **Herramienta.** Variante de diagnóstico `expressions-2-p4-bi`
+  (`docs/esp32s3-voice-bargein-diag.md`):
+  - r1: `1b84321`, `ea3fc87c…`;
+  - r2: `112524d`, `6ef54331…`; estimador agrupado en +35..+41 muestras;
+  - r3: `74c6d1d`, `244bb6d1…`, instalada; ventanas de comienzo de reproducción.
+- **Medido** (§10 del documento de barge-in).
+  - Campaña L/S cerrada con 6 parejas, de las que 1 se excluye. En las 5 limpias, L − S tiene
+    mediana +0,9 dB y signo positivo en 3 de 5.
+  - La hipótesis del reposo largo como causa exclusiva queda debilitada, no refutada.
+  - Los excesos ≥ +10 dB se concentran en las dos primeras sesiones del arranque que además tenían
+    reposo largo (3 de 3), con un contraejemplo tardío. Con 2 arranques no se separan los dos
+    factores.
+- **Decisión vigente.** Sin evidencia suficiente para ajustar AEC, NLP, SE/BSS, VAD ni
+  `AUDIO_REFERENCE_DELAY_US`.
+- **Siguiente paso, sin decidir.** Si se retoma, hacen falta varios arranques controlados con la
+  primera sesión de reposo corto y la segunda de reposo largo, y al revés. Necesita autorización de
+  reinicios.
+
+## P6. Reconocimiento inesperado en la sesión L6 (incidencia aislada)
+
+- **Hechos.** Un STT de 8 bytes llegó 1,29 s después del fin natural de una respuesta.
+  - m1 subió a −33..−37 dBFS; m2 no subió (−51..−56).
+  - VAD local 0.
+  - Según el usuario, la respuesta no correspondía a nada de lo que se dijo, y la primera pregunta
+    de la sesión no se entendió.
+- **No se atribuye al eco.** Hipótesis abiertas: un sonido cercano a m1, acoplamiento mecánico del
+  altavoz a m1, o interpretación del servidor sobre ruido débil.
+- **Privacidad.** No se recuperan ni registran transcripciones.
+- Un solo caso. Se vigila si se repite.
+
+## P7. `EspUdp: Send failed errno=12` en la ráfaga de la palabra de activación (incidencia aislada)
+
+- **Hecho.** Ocurrió 1 vez en 27 aperturas de sesión con EPWT60, durante el envío seguido de los
+  33 paquetes Opus de la palabra de activación. Se perdió como mucho un paquete y la sesión siguió
+  con normalidad.
+- **Sin indicio de presión de heap.** El mínimo de SRAM interna no cambió desde el arranque.
+- **Hipótesis no confirmada.** Recursos de transmisión agotados por la ráfaga: los buffers TX
+  dinámicos del Wi-Fi (32) o la cola ARP. El log no permite distinguirlos.
+- **Mitigación posible, sin decidir.** Ritmo o reintento con un tick de espera al recibir ENOMEM en
+  `ContinueWakeWordInvoke`. Afecta a código compartido de XiaoZhi.

@@ -1,6 +1,8 @@
 # SPuC Voice — Diagnóstico observacional de barge-in
 
-**Estado.** Candidata de diagnóstico validada solo offline. No está instalada.
+**Estado.** Revisión 3 (`244bb6d1…`) instalada el 28/11/2026. Piloto P0 y campaña emparejada L/S
+cerradas (§10). Sin cambios de AEC, NLP, SE/BSS, VAD ni retardo de referencia. Las secciones 1–9
+describen las revisiones en el orden en que se diseñaron.
 
 **Rama y base.**
 - Rama `dev/spuc-bargein-diag`, creada desde `2e1e5dc`; el firmware equivale a `ecc8dcb`, la imagen
@@ -466,3 +468,204 @@ r2 +13,6 dB) daban los mayores excesos sin voz presente.
 - Esta rectificación no aporta evidencia de ninguna causa nueva; solo corrige la premisa.
 - El protocolo A de 9.6 queda superado. El seguimiento se diseña sobre comienzos `session` con
   reposos cortos y largos alternados, dentro de un mismo arranque.
+
+## 10. Campaña física de r3: piloto P0 y parejas L/S (cerrada)
+
+### 10.1 Capturas
+
+| Captura | Duración | Arranques | Sesiones | Manifiesto (fuera de Git) |
+|---|---|---|---|---|
+| boot 1 (P0), 28/11 20:18–22:23 | 7544 s | 1 (POWERON al abrir el puerto) | 8 | `tmp/physical-r3/capture-r3-boot1-SHA256SUMS` (`4360072e…`) |
+| boot 2 (parejas), 28/11 22:24–29/11 01:31 | 11 246 s | 1 (POWERON al abrir el puerto) | 12 | `tmp/physical-r3/capture-r3-boot2-SHA256SUMS` (`e9880a58…`) |
+
+- Las horas son locales (UTC+1).
+- Los logs están redactados en origen: los textos STT/TTS se sustituyen por su longitud.
+  Se comprobó que no queda ninguna línea `>>`/`<<` ni ningún campo JSON de texto sin redactar.
+- boot 2 se cerró con la parada ordenada del capturador (archivo de control `stop`): no se escribió
+  nada en el puerto y no hubo arranque nuevo durante la captura (`boots=1`). No se observó el
+  dispositivo después del cierre.
+- Volumen 40 en todas las sesiones (eventos `k=7`). `data_volume` del AFE vale siempre 0 y
+  `trigger_channel_id` siempre 2, así que no aportan información.
+
+### 10.2 Protocolo ejecutado
+
+- Unidad de análisis: la sesión. Cada pareja es una sesión L (reposo largo sin referencia) seguida
+  de una sesión S (reposo corto) en el mismo arranque.
+- Métrica primaria E0: salida del AFE − `m1ac` en los 0,6 s posteriores al primer comienzo de TTS
+  de la sesión (bloques 5–10 de `bi-on`).
+  - Las dos señales tienen escalas distintas: E0 no es una ganancia del AEC.
+  - Línea base del arranque: mediana de los comienzos `turn`/`resume` situados ≥ 10 s después del
+    primer comienzo de su sesión. boot 1: +3,1 dB (IQR −1,1..+5,7, n = 77). boot 2: +0,1 dB
+    (IQR −3,3..+2,5, n = 36).
+- Previstas 10 parejas; se hicieron 6. El usuario cerró la campaña sin las 4 restantes.
+- Los reposos reales no siguieron el plan: L entre 15 y 31 min, S entre 11 y 47 s.
+
+### 10.3 Resultados de las seis parejas (boot 2)
+
+| Pareja | Reposo L / S (s) | E0 L | E0 S | L − S | Observaciones |
+|---|---|---|---|---|---|
+| 1 | 924 / 30 | +21,2 | +1,2 | +20,0 | **excluida**: L1 es el primer TTS del arranque |
+| 2 | 1170 / 38 | +9,9 | +3,2 | +6,7 | |
+| 3 | 1863 / 19 | +2,0 | +4,6 | −2,6 | |
+| 4 | 1714 / 11 | −5,9 | +3,4 | −9,3 | ruido ambiente previo algo mayor (m1 −39,6 dBFS) |
+| 5 | 1770 / 26 | +5,0 | +4,1 | +0,9 | VAD local activo en S5 |
+| 6 | 1742 / 47 | +3,1 | −6,7 | +9,8 | referencia algo menor en L6 (−22,7 dBFS) |
+
+- Las 12 sesiones cierran con despedida; una sola instancia del AFE (creada a 8,3 s).
+- Referencia en los primeros 0,6 s: −17..−23 dBFS. Ruido ambiente en los 60 s previos al wake:
+  −38,5..−45 dBFS.
+- Parejas limpias (2–6): L − S = +6,7, −2,6, −9,3, +0,9 y +9,8. Mediana +0,9 dB; signo positivo
+  en 3 de 5.
+- Solo L1 supera la línea base en ≥ 10 dB. En L4 el ruido ambiente era algo mayor y su E0 es la
+  más baja: no hay indicio de que inflara el exceso.
+- Análisis solo descriptivo. Con 5 parejas no se calcula significación.
+
+**Conclusiones aceptadas.**
+- El exceso elevado no se reproduce de forma consistente tras reposos largos.
+- La hipótesis de que el exceso depende **exclusivamente** del reposo prolongado sin referencia
+  queda **debilitada, no refutada**: la muestra es pequeña y los reposos no fueron los previstos.
+- No hay evidencia suficiente para ajustar AEC, NLP, SE/BSS, VAD ni `AUDIO_REFERENCE_DELAY_US`.
+
+### 10.4 ¿Se concentran los excesos en los primeros turnos del arranque? (offline)
+
+Las dos capturas de r3 son las únicas con ventanas de comienzo. Residuo = E0 − línea base del
+arranque. Script `tmp/physical-r3/analysis4/early_boot.py`; salida `early-boot.txt`.
+
+| Grupo (primer TTS de cada sesión) | n | Mediana del residuo | Residuo ≥ +10 dB |
+|---|---|---|---|
+| Sesiones 1–2 de cada arranque | 4 | +12,4 | 3 |
+| Sesiones 3 y siguientes | 16 | +3,1 | 1 |
+| Reposo ≥ 10 min, sesiones 1–2 | 3 | +13,0 | 3 |
+| Reposo ≥ 10 min, sesiones 3+ | 7 | +3,0 | 1 (boot 1, sesión 8: +19,1) |
+| Reposo < 10 min, sesiones 1–2 | 1 | +1,1 | 0 |
+| Reposo < 10 min, sesiones 3+ | 9 | +3,2 | 0 |
+
+**Controles.**
+- Volumen: 40 en todas las sesiones, sin variación que controlar.
+- Ambiente: partiendo por la mediana (−40,7 dBFS), el patrón «primeras sesiones más altas» aparece
+  en ambas mitades (más silenciosa: +16,4 frente a +3,6; más ruidosa: +7,1 frente a +2,2).
+- Correlaciones de rango con el residuo, solo descriptivas: orden de sesión −0,26; minutos desde el
+  arranque −0,25; reposo +0,16; referencia −0,03; ambiente −0,15.
+
+**Otros hechos.**
+- Los diez primeros comienzos de cada arranque (sonido de arranque y primeros turnos) no están
+  elevados: mediana −2,9 y −3,0 dB.
+- Cuando el exceso aparece, puede durar varios turnos. En la sesión 2 de boot 1 hay cinco
+  comienzos `turn`/`resume` ≥ +10 dB en los 45 s siguientes. En la sesión 8 de boot 1, dos
+  `resume`. En boot 2, la sesión 1 no tiene comienzos elevados después del primero.
+- Antecedentes con otra métrica (subida − m1, sin línea base) en el primer TTS de cada arranque:
+  r1 +3,1 dB, r2 +13,6 dB.
+
+**Lectura.**
+- Los excesos elevados se concentran en las dos primeras sesiones del arranque **que además tenían
+  reposo largo** (3 de 3). La única primera sesión con reposo corto no lo muestra (1 caso).
+- Hay un contraejemplo tardío: la sesión 8 de boot 1 (+19,1 dB, 102 min después del arranque,
+  tras 30 min de reposo).
+- Con estos datos no se separa «primeros turnos del arranque» de «reposo largo al principio del
+  arranque». El número de arranques independientes es 2 (o 4 con r1 y r2, que usan otra métrica).
+- Hipótesis abierta, no demostrada: el exceso podría depender de un estado del AFE/AEC que se
+  establece al principio del arranque y se manifiesta con el primer reposo largo. No se ha
+  identificado ningún mecanismo.
+
+### 10.5 Incidencia L6: reconocimiento inesperado (separada, sin atribuir)
+
+- Descripción del usuario: el dispositivo no entendió la primera pregunta y respondió «de nada»
+  sin que nadie dijera «gracias».
+- **Hechos** (eventos y energías; no se recuperaron ni registraron transcripciones):
+  - tras el saludo, hubo VAD local ~0,9 s con m1/m2 a −31..−37 dBFS;
+  - el cuarto intercambio terminó de forma natural a 9593,74 s;
+  - 1,29 s después llegó un STT de 8 bytes (9595,04 s), con la respuesta presumiblemente asociada;
+  - en los ~0,5 s tras el fin de la referencia, m1 subió a −33..−37 dBFS y m2 se mantuvo en
+    −51..−56; subida −34..−38; VAD local 0 en toda la ventana.
+- **Hipótesis, ninguna demostrada:** sonido cercano a m1; cola del altavoz acoplada mecánicamente a
+  m1; interpretación del servidor sobre ruido débil.
+- **No se atribuye al eco.** El VAD fue 0 y una subida en un solo micrófono no basta como evidencia.
+- Se registra como incidencia aparte en `docs/esp32s3-voice-pending.md` (P6).
+
+### 10.6 Fallo UDP `errno=12` al abrir S6
+
+- **Hecho.** `EspUdp: Send failed: ret=-1, errno=12` (ENOMEM) a 9653,068 s, 30 ms después de
+  detectar «Alexa». Coincide con el bucle que envía seguidos los 33 paquetes Opus de la palabra de
+  activación (`Application::ContinueWakeWordInvoke`, `CONFIG_SEND_WAKE_WORD_DATA=y`), justo después de
+  pasar el Wi-Fi a `PERFORMANCE`. Se perdió como mucho un paquete. La sesión siguió con normalidad
+  (RTT UDP 201 ms, STT y respuestas).
+- **Frecuencia.** 1 de 27 aperturas de sesión en las capturas con EPWT60 (p4c 2, r1 3, r2 2,
+  r3 20). Todas las aperturas envían 33 paquetes.
+- **Memoria.** No hay indicio de presión de heap.
+  - SRAM interna libre: 132 279 B a 9647,7 s.
+  - El mínimo histórico (33 468 B) se alcanzó a 17,7 s y no volvió a bajar en todo el arranque,
+    tampoco durante la ráfaga.
+- **Recursos de red.**
+  - `CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=32`, menos que los 33 paquetes de la ráfaga.
+  - En ESP-IDF, `send()` UDP devuelve ENOMEM cuando el driver Wi-Fi no tiene buffers de
+    transmisión libres ([esp-idf #516](https://github.com/espressif/esp-idf/issues/516),
+    [foro ESP32](https://esp32.com/viewtopic.php?t=4751)). También puede ocurrir mientras se
+    resuelve ARP y la cola está llena ([esp-idf #14611](https://github.com/espressif/esp-idf/issues/14611)).
+- **Lectura.** Una hipótesis no confirmada es la saturación transitoria de los recursos de
+  transmisión por una ráfaga sin ritmo: los buffers TX del Wi-Fi o la cola ARP. El log no las
+  distingue. No se propone cambio ahora; queda como incidencia aislada (P7 en pendientes).
+
+### 10.7 «Ventanas tardías» y pérdida de datos diagnósticos
+
+**Corrección.** En el informe de las seis parejas se habló de «262 ventanas tardías». Es
+incorrecto: `late=262` era el retraso en milisegundos del último informe, no un recuento.
+
+**Significado** (`diag_2k2_report.cc`).
+- `win` es el intervalo cubierto por un informe `bi`: desde el instante tomado antes del informe
+  anterior hasta el comienzo de este.
+- `late = win − 5000 ms` es el retraso del reportero (prioridad 0): el tiempo que tardan las
+  secciones anteriores del informe en escribirse por UART, más las expropiaciones.
+- Las ventanas se encadenan. Un informe tardío alarga su ventana, sin dejar huecos sin cubrir.
+- Solo se pierde información si:
+  - un ring da la vuelta antes de leerse (frames 16 s, subida ~19 s, eventos 256);
+  - la estimación de retardo se salta por `late > 2500 ms`;
+  - un comienzo se vuelca después de su retención.
+
+**Medido** (`analysis4/late_loss.py`, `late-loss.txt`).
+
+| | boot 1 | boot 2 |
+|---|---|---|
+| Informes | 1455 | 2173 |
+| `late` mediana / p99 / máx. | 260 / 1096 / 1953 ms | 267 / 933 / 1357 ms |
+| Informes con `late > 2500` | 0 | 0 |
+| Máximo por ventana: frames / subida / eventos | 65/160, 101/320, 24/256 | 61/160, 96/320, 26/256 |
+| `events_lost`, `snap_lost`, `pend` | 0, 0, 0 | 0, 0, 0 |
+| Comienzos vistos / volcados / tardíos | 102/102/0 | 74/74/0 |
+| Cola de comienzos máx. / descartes | 2 de 4 / 0 | 2 de 4 / 0 |
+| `lost` > 0 en líneas `bi-on` / `bi-snap` | 0 / 0 | 0 / 0 |
+| `xc=late` | 0 | 0 |
+
+**Conclusión.** No se perdió ningún dato diagnóstico en ninguna de las dos capturas.
+
+### 10.8 Estabilidad (boot 2)
+
+- 0 panic, WDT, abort ni canario de pila. Un solo arranque.
+- Mínimos de pila libre: `Tmr Svc` 1072 B, `D2K2` 1368 B, `audio_afe` 1804 B, `afe_ingress`
+  1936 B, `audio_input` 4692 B, `main` 5736 B.
+- EPWT60: 45 episodios, resets 45/45, 0 timeouts, recuperación máxima 5,9 ms, 0 ventanas en
+  cascada.
+- Opus: `encdrop`, `dfull` y `dstale` a 0; `dnspk` 38.
+- I²S: 34 descartes en 13 incrementos.
+  - 12 incrementos (19 descartes) llegan a ≤ 5,4 s de una apertura de sesión.
+  - El otro (15 descartes, consumidor parado 190 ms) ocurrió en Idle a 6739 s, unos 18 s después de
+    una reconexión Wi-Fi. Coincide con una ventana de CPU de MQTT alta (52 ‰) y con un episodio
+    P4 recuperado en 5,9 ms.
+  - La otra reconexión (5281 s) también tuvo, unos 19 s después, una ventana de MQTT 50 ‰ y un
+    episodio P4, sin descartes I²S.
+  - La relación con las reconexiones es solo temporal; no está demostrado que las causen.
+  - Esto corrige la afirmación anterior de que los descartes I²S solo ocurren al abrir sesión.
+- Errores `E`:
+  - dos desconexiones Wi-Fi/TLS/MQTT con reconexión, a 5281 s y 6721 s (23:52 y 00:16), fuera de
+    las sesiones;
+  - el fallo UDP de 10.6.
+- Coste de D2K2: informe de hasta 865 ms con volcados; correlación hasta 115 ms.
+
+### 10.9 Estado
+
+- Campaña L/S cerrada con 6 parejas (1 excluida). No se harán las 4 restantes.
+- r3 sigue instalada (`244bb6d1…`). La retirada a una imagen sin diagnóstico necesita autorización
+  aparte.
+- La investigación del exceso transitorio sigue abierta como pendiente acústico propio (P5),
+  separada del cierre funcional de P4 (`docs/esp32s3-voice-p4-afe-recovery.md` §12).
+- Artefactos de análisis (fuera de Git): `tmp/physical-r3/analysis3/` (instantánea congelada
+  `c4116e76…`, `pairs.py`) y `tmp/physical-r3/analysis4/` (scripts y salidas de 10.4–10.8).
