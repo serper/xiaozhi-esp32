@@ -14,11 +14,16 @@
     runs under it, but its memory-order argument rests on the C++ model, not on TSan.
   * contracts: off by default and enabled by no build variant; every hook is behind the flag;
     with the flag removed the hooked sources are byte-identical to the shadow-gate base
-    (79225b98) and audio/shadow_gate.h is unchanged; shared words use loads/stores only (no
+    (79225b98) except for non-turn-diag changes pinned one by one (exact diff sha256, owner test)
+    in fixtures/authorized_base_changes.json, and the guarded turn-diag blocks are exactly those
+    of the consolidated commit (699c1280); audio/shadow_gate.h is unchanged; shared words use
+    loads/stores only (no
     read-modify-write, no 64-bit atomics); nothing is inserted between the AFE output and the
     encoder callback; producers never log, lock or allocate; no text, PCM or encoded payload is
     stored (lengths and sizes only); the buffers are published only by the 2K.2 reporter.
 """
+import difflib
+import hashlib
 import json
 import re
 import shutil
@@ -43,6 +48,9 @@ PRODUCERS = [
 REPORTER = BOARD / "diag_2k2_report.cc"
 HOOKED = PRODUCERS + [REPORTER]
 BASE_COMMIT = "79225b98b26a873c1a612f319d47fa3a51c9368d"  # shadow gate (installed candidate)
+TURN_DIAG_COMMIT = "699c1280077b08deb57bd77aae4c7518eea234e1"  # turn diagnostic (consolidated)
+# Non-turn-diag changes to hooked sources, each pinned to its exact diff against BASE_COMMIT.
+AUTHORIZED = ROOT / "scripts/tests/fixtures/authorized_base_changes.json"
 
 
 def strip_flag(text, flag=FLAG):
@@ -99,10 +107,41 @@ def producer_part(header):
     return code_only(header.split("// Anchor reasons")[0])
 
 
-def git_show(rel):
-    r = subprocess.run(["git", "show", f"{BASE_COMMIT}:{rel}"], cwd=ROOT, capture_output=True,
+def git_show(rel, commit=BASE_COMMIT):
+    r = subprocess.run(["git", "show", f"{commit}:{rel}"], cwd=ROOT, capture_output=True,
                        text=True)
     return r
+
+
+def base_diff(rel, base, text):
+    """Unified diff (3 lines of context) from the base file to the flag-stripped source."""
+    return "".join(difflib.unified_diff(base.splitlines(keepends=True),
+                                        text.splitlines(keepends=True),
+                                        fromfile=f"a/{rel}", tofile=f"b/{rel}"))
+
+
+def authorized_base_changes():
+    """{path: {"change", "diff_sha256"}} from AUTHORIZED; the file is optional (no changes)."""
+    if not AUTHORIZED.exists():
+        return {}
+    data = json.loads(AUTHORIZED.read_text())
+    if data.get("base_commit") != BASE_COMMIT:
+        raise AssertionError(f"{AUTHORIZED.name}: base_commit is not {BASE_COMMIT}")
+    files = {}
+    for change in data["changes"]:
+        for key in ("name", "owner_test", "doc", "files"):
+            if not change.get(key):
+                raise AssertionError(f"{AUTHORIZED.name}: change without {key}")
+        for key in ("owner_test", "doc"):
+            if not (ROOT / change[key]).is_file():
+                raise AssertionError(f"{AUTHORIZED.name}: {change[key]} does not exist")
+        for rel, entry in change["files"].items():
+            if rel in files:
+                raise AssertionError(f"{AUTHORIZED.name}: {rel} authorized twice")
+            if not re.fullmatch(r"[0-9a-f]{64}", entry.get("diff_sha256", "")):
+                raise AssertionError(f"{AUTHORIZED.name}: {rel} without diff_sha256")
+            files[rel] = {"change": change["name"], "diff_sha256": entry["diff_sha256"]}
+    return files
 
 
 @unittest.skipUnless(shutil.which("c++"), "requires a host C++ compiler")
@@ -171,8 +210,14 @@ class TurnDiagContractTests(unittest.TestCase):
             self.assertNotIn(FLAG, rel.read_text())
 
     def test_flag_off_sources_identical_to_base(self):
+        """With the flag removed every hooked source equals the shadow-gate base, except for
+        changes outside turn-diag that are authorized one by one in AUTHORIZED: each is pinned
+        to the exact unified diff (sha256) against the base and names its owner test. Any
+        other difference, an altered authorized diff or a stale entry fails."""
         if shutil.which("git") is None:
             self.skipTest("git not available")
+        authorized = authorized_base_changes()
+        seen = set()
         for path in HOOKED + [KCONFIG]:
             rel = path.relative_to(ROOT).as_posix()
             r = git_show(rel)
@@ -184,7 +229,30 @@ class TurnDiagContractTests(unittest.TestCase):
                 text = text[:i] + text[text.index("\nconfig ", i + 1) + 1:]
             else:
                 text = strip_flag(text)
-            self.assertEqual(text, r.stdout, rel)
+            if text == r.stdout:
+                self.assertNotIn(rel, authorized, f"stale authorized change: {rel}")
+                continue
+            diff = base_diff(rel, r.stdout, text)
+            digest = hashlib.sha256(diff.encode()).hexdigest()
+            self.assertIn(rel, authorized, f"unauthorized change against the base:\n{diff}")
+            self.assertEqual(digest, authorized[rel]["diff_sha256"],
+                             f"{rel}: differs from the authorized change "
+                             f"({authorized[rel]['change']}):\n{diff}")
+            seen.add(rel)
+        self.assertEqual(seen, set(authorized), "authorized change for a file not checked here")
+
+    def test_turn_diag_blocks_identical_to_commit(self):
+        """The guarded turn-diag code itself is exactly the consolidated commit's."""
+        if shutil.which("git") is None:
+            self.skipTest("git not available")
+        for path in HOOKED:
+            rel = path.relative_to(ROOT).as_posix()
+            r = git_show(rel, TURN_DIAG_COMMIT)
+            if r.returncode != 0:
+                self.skipTest(f"turn-diag commit not available: {r.stderr.strip()}")
+            self.assertEqual(guarded_blocks(path.read_text()), guarded_blocks(r.stdout), rel)
+        r = git_show(HEADER.relative_to(ROOT).as_posix(), TURN_DIAG_COMMIT)
+        self.assertEqual(HEADER.read_text(), r.stdout)
 
     def test_shadow_gate_untouched(self):
         if shutil.which("git") is None:

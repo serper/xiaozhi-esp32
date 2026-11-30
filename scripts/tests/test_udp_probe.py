@@ -113,7 +113,7 @@ int main() {
         opened_start = text.index('bool MqttProtocol::IsAudioChannelOpened() const {')
         sends_start = text.index('bool MqttProtocol::SendText(')
         sends_end = text.index('void MqttProtocol::CloseAudioChannel(', sends_start)
-        callback_start = text.index('    udp->OnMessage([this, generation, probe]')
+        callback_start = text.index('    udp->OnMessage([rx = rx_gate_, generation, probe]')
         callback_end = text.index('\n    if (auto connected = udp->Connect', callback_start)
         callback = text[callback_start:callback_end]
         close_end = text.index('bool MqttProtocol::OpenAudioChannel()', sends_end)
@@ -125,6 +125,7 @@ int main() {
                                 'std::lock_guard<ObservedMutex>')
         source = r'''
 #include "main/protocols/udp_probe.h"
+#include "main/protocols/receive_gate.h"
 #include <cassert>
 #include <memory>
 #include <algorithm>
@@ -236,6 +237,10 @@ struct Udp {
         if (on_send) on_send(data);
         return data.size();
     }
+    // Disconnect does not stop Deliver(): the protocol-level guards are what is tested.
+    int disconnects = 0;
+    void Disconnect() { ++disconnects; }
+    bool CallbacksQuiesced() const { return true; }
 };
 #define ESP_LOGE(...)
 #define ESP_LOGW(...)
@@ -275,6 +280,9 @@ struct MqttProtocol {
     Timer timer;
     Timer* probe_timer_ = &timer;
     std::shared_ptr<Udp> udp_;
+    const std::shared_ptr<ReceiveGate<MqttProtocol>> rx_gate_ =
+        std::make_shared<ReceiveGate<MqttProtocol>>(this);
+    std::vector<std::shared_ptr<Udp>> retired_udp_;
     int failures = 0;
     int closes = 0;
     std::unique_ptr<Mqtt> mqtt_ = std::make_unique<Mqtt>();
@@ -311,6 +319,10 @@ struct MqttProtocol {
     void ArmProbeTimer(int64_t due);
     void ProcessPending();
     void ReceivePong(const std::shared_ptr<ProbeChannel>&, const std::string&);
+    std::unique_ptr<AudioStreamPacket> HandleUdpMessage(
+        uint64_t, const std::shared_ptr<ProbeChannel>&, const std::string&);
+    void ReleaseUdp(std::shared_ptr<Udp>);
+    bool RetiredUdpQuiesced();
 };
 '''
         source += method
@@ -599,6 +611,15 @@ int main() {
     assert(audio_received == 0 && protocol.remote_sequence_ == 0);
     reopened_wire->Deliver(audio_bytes);
     assert(audio_received == 1 && protocol.remote_sequence_ == 1);
+    assert(wire->disconnects == 1 && reopened_wire->disconnects == 0);
+
+    // Once the protocol closes its receive gate (destructor), a callback that is still
+    // registered cannot reach protocol state or the sink, even for a valid next packet.
+    auto next_audio = audio_bytes;
+    next_audio[15] = 2;
+    assert(protocol.rx_gate_->Close(0));
+    reopened_wire->Deliver(next_audio);
+    assert(audio_received == 1 && protocol.remote_sequence_ == 1);
 
 }
 '''
@@ -606,8 +627,17 @@ int main() {
             cpp = pathlib.Path(directory) / 'pong_test.cc'
             binary = pathlib.Path(directory) / 'pong_test'
             cpp.write_text(source)
-            subprocess.run(['c++', '-std=c++17', '-pthread', '-Wall', '-Wextra', '-Werror',
-                            '-I', str(ROOT), str(cpp), '-o', str(binary)] + flags,
+            # Minimal FreeRTOS surface used by receive_gate.h (Close() polling only).
+            stubs = pathlib.Path(directory) / 'freertos'
+            stubs.mkdir()
+            (stubs / 'FreeRTOS.h').write_text(
+                '#pragma once\n#include <cstdint>\ntypedef uint32_t TickType_t;\n'
+                '#define pdMS_TO_TICKS(ms) ((TickType_t)(ms))\n')
+            (stubs / 'task.h').write_text(
+                '#pragma once\n#include <thread>\n'
+                'inline void vTaskDelay(TickType_t) { std::this_thread::yield(); }\n')
+            subprocess.run(['c++', '-std=c++20', '-pthread', '-Wall', '-Wextra', '-Werror',
+                            '-I', str(ROOT), '-I', directory, str(cpp), '-o', str(binary)] + flags,
                            check=True, capture_output=True, text=True)
             result = subprocess.run([str(binary)], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)

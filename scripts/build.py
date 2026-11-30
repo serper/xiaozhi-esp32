@@ -1080,6 +1080,7 @@ def _select_variants_for_changes(
         if not path:
             continue
         if (path in global_paths or path.startswith("components/") or
+                path.startswith("third_party/") or
                 path.startswith("partitions/") or
                 path.startswith("sdkconfig.defaults") or
                 path.startswith("scripts/ci/") or

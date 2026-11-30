@@ -565,6 +565,7 @@ class BoardSelectionTests(unittest.TestCase):
             "main/boards/common/board.cc",
             "main/application.cc",
             "components/esp-ml307/src/at_modem.cc",
+            "third_party/esp-ml307/src/esp/esp_udp.cc",
             "scripts/build_default_assets.py",
             "scripts/build.py",
         ):

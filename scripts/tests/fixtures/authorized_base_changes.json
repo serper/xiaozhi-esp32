@@ -1,0 +1,18 @@
+{
+  "base_commit": "79225b98b26a873c1a612f319d47fa3a51c9368d",
+  "comment": "Changes to turn-diag hooked sources that are not turn-diag, each pinned to the exact unified diff (difflib, 3 lines of context) between the base file and the source with every CONFIG_SPUC_TURN_DIAG block removed. Updating an entry is a review decision.",
+  "changes": [
+    {
+      "name": "transport-lifecycle",
+      "owner_test": "scripts/tests/test_transport_lifecycle.py",
+      "doc": "docs/esp32s3-voice-transport-lifecycle.md",
+      "files": {
+        "main/protocols/mqtt_protocol.cc": {
+          "diff_sha256": "ca6a9096569487b44d9bb3151aef9e8443c4709b251abe508b5414623b4bc534",
+          "added_lines": 155,
+          "removed_lines": 91
+        }
+      }
+    }
+  ]
+}

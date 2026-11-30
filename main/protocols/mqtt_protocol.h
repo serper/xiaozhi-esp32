@@ -9,6 +9,7 @@
 #include <psa/crypto.h>
 #include <udp.h>
 #include "protocol.h"
+#include "receive_gate.h"
 #include "udp_probe.h"
 
 #include <atomic>
@@ -17,12 +18,17 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <vector>
 #if CONFIG_SPUC_DIAG_2K2
 #include "audio/diag_2k2.h"
 #endif
 
 #define MQTT_PING_INTERVAL_SECONDS 90
 #define MQTT_RECONNECT_INTERVAL_MS 60000
+// Longest time the destructor waits for UDP receive sections that are using the protocol.
+// They only take short locks and do bounded work; exceeding it means a deadlock or a
+// starved task, and the destructor then fail-stops instead of freeing the object.
+#define MQTT_RX_GATE_CLOSE_WAIT_MS 2000
 
 #define MQTT_PROTOCOL_SERVER_HELLO_EVENT (1 << 0)
 
@@ -57,6 +63,14 @@ private:
     // AT event task) also needs that mutex, so holding it across a blocking
     // Send() would stall AT response parsing and cause spurious timeouts.
     std::shared_ptr<Udp> udp_;
+    // UDP receive callbacks reach this object only through the gate (they never capture
+    // this); the destructor closes it, so a callback that outlives the protocol is harmless.
+    const std::shared_ptr<ReceiveGate<MqttProtocol>> rx_gate_ =
+        std::make_shared<ReceiveGate<MqttProtocol>>(this);
+    // Main task only. Disconnected sockets whose receive callback may still be running:
+    // kept until CallbacksQuiesced(), and no new channel opens meanwhile, so callbacks of
+    // two channel generations never run at the same time.
+    std::vector<std::shared_ptr<Udp>> retired_udp_;
     psa_key_id_t aes_key_id_ = PSA_KEY_ID_NULL;
     std::string aes_nonce_;
     std::string udp_server_;
@@ -83,7 +97,14 @@ private:
     std::atomic<bool> hello_valid_{false};
 
     void ArmProbeTimer(int64_t due);
+    void ReleaseUdp(std::shared_ptr<Udp> udp);
+    bool RetiredUdpQuiesced();
     void ReceivePong(const std::shared_ptr<ProbeChannel>& channel, const std::string& data);
+    // UDP receive task, inside rx_gate_. Returns the packet for the incoming-audio sink,
+    // which the caller runs outside the gate.
+    std::unique_ptr<AudioStreamPacket> HandleUdpMessage(uint64_t generation,
+                                                        const std::shared_ptr<ProbeChannel>& probe,
+                                                        const std::string& data);
 
     bool StartMqttClient(bool report_error = false);
     void ParseServerHello(const cJSON* root);

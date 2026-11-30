@@ -9,6 +9,7 @@
 #include <netdb.h>
 #include <algorithm>
 #include <charconv>
+#include <cstdlib>
 #include <cstring>
 #include <system_error>
 #include "assets/lang_config.h"
@@ -58,6 +59,16 @@ MqttProtocol::~MqttProtocol() {
         esp_timer_delete(reconnect_timer_);
     }
 
+    // From here on no UDP receive callback reaches this object. Sections already inside
+    // the gate only do bounded work; a still running receive task or a sink blocked outside
+    // the gate does not delay this.
+    if (!rx_gate_->Close(MQTT_RX_GATE_CLOSE_WAIT_MS)) {
+        // Freeing the object under a section that is using it would be a use-after-free.
+        ESP_LOGE(TAG, "UDP receive section still using the protocol after %d ms",
+                 MQTT_RX_GATE_CLOSE_WAIT_MS);
+        abort();
+    }
+
     std::shared_ptr<Udp> udp;
     {
         std::lock_guard<std::mutex> lock(channel_mutex_);
@@ -70,7 +81,9 @@ MqttProtocol::~MqttProtocol() {
             probe_timer_ = nullptr;
         }
     }
-    udp.reset();
+    // Sockets whose callback is still running stay in retired_udp_ and are released with it;
+    // their receive tasks keep what they use alive (the gate, the probe, the sink).
+    ReleaseUdp(std::move(udp));
     mqtt_.reset();
 
     {
@@ -288,10 +301,10 @@ void MqttProtocol::CloseAudioChannel(bool send_goodbye) {
     {
         // Destroying the socket waits for its receive task to exit.
         diag2k2::Op diag_udp_close(diag2k2::g.udp_close, false);
-        udp.reset();
+        ReleaseUdp(std::move(udp));
     }
 #else
-    udp.reset();
+    ReleaseUdp(std::move(udp));
 #endif
 
     ESP_LOGI(TAG, "Closing audio channel, send_goodbye: %d", send_goodbye);
@@ -333,7 +346,13 @@ bool MqttProtocol::OpenAudioChannel() {
         probe_channel_.reset();
         previous_udp = std::move(udp_);
     }
-    previous_udp.reset();
+    ReleaseUdp(std::move(previous_udp));
+    if (!RetiredUdpQuiesced()) {
+        // Never let callbacks of two channel generations run at the same time.
+        ESP_LOGE(TAG, "Previous UDP receive callback still running; not opening a channel");
+        SetError(Lang::Strings::SERVER_ERROR, "udp receiver busy");
+        return false;
+    }
 #if CONFIG_SPUC_DIAG_2K2
     // The previous receive task has exited; the next one starts a fresh arrival history.
     diag_rx_ = {};
@@ -372,97 +391,24 @@ bool MqttProtocol::OpenAudioChannel() {
         std::lock_guard<std::mutex> lock(channel_mutex_);
         probe = probe_channel_;
     }
-    udp->OnMessage([this, generation, probe](const std::string& data) {
-        // Record/claim PONG reception before any channel-lock wait. ReceivePong
-        // checks the captured channel identity under that lock, including after
-        // close/reopen, so the audio generation gate must not precede it.
-        if (!data.empty() && static_cast<uint8_t>(data[0]) == 0x03) {
-            ReceivePong(probe, data);
-            return;
-        }
+    // The callback never captures this: the protocol part runs inside the gate, and the sink
+    // (copied inside it, so it stays valid with whatever it captured) runs after leaving it.
+    udp->OnMessage([rx = rx_gate_, generation, probe](const std::string& data) {
+        std::unique_ptr<AudioStreamPacket> packet;
+        std::function<void(std::unique_ptr<AudioStreamPacket> packet)> sink;
         {
-            std::lock_guard<std::mutex> lock(channel_mutex_);
-            if (generation != channel_generation_) {
+            ReceiveGate<MqttProtocol>::Entry entry(*rx);
+            auto* self = entry.owner();
+            if (self == nullptr) {
                 return;
             }
-        }
-        /*
-         * UDP Encrypted OPUS Packet Format:
-         * |type 1u|flags 1u|payload_len 2u|ssrc 4u|timestamp 4u|sequence 4u|
-         * |payload payload_len|
-         */
-        constexpr size_t kAudioHeaderSize = 16;
-        if (data.size() < kAudioHeaderSize) {
-            ESP_LOGE(TAG, "Invalid audio packet size: %zu", data.size());
-            return;
-        }
-        if (static_cast<uint8_t>(data[0]) != 0x01) {
-            ESP_LOGE(TAG, "Invalid audio packet type: %x", static_cast<uint8_t>(data[0]));
-            return;
-        }
-        uint16_t payload_len = 0;
-        uint32_t timestamp = 0;
-        uint32_t sequence = 0;
-        memcpy(&payload_len, data.data() + 2, sizeof(payload_len));
-        memcpy(&timestamp, data.data() + 8, sizeof(timestamp));
-        memcpy(&sequence, data.data() + 12, sizeof(sequence));
-        payload_len = ntohs(payload_len);
-        timestamp = ntohl(timestamp);
-        sequence = ntohl(sequence);
-        if (data.size() != kAudioHeaderSize + payload_len) {
-            ESP_LOGE(TAG, "Audio payload length mismatch: header=%u, datagram=%zu",
-                     static_cast<unsigned>(payload_len), data.size() - kAudioHeaderSize);
-            return;
-        }
-#if CONFIG_SPUC_DIAG_2K2
-        diag2k2::Op diag_process(diag2k2::g.udp_process, true);
-        const int64_t diag_arrival = diag_process.start_us();
-        diag_rx_.Arrival(diag_arrival);
-#endif
-
-        {
-            std::lock_guard<std::mutex> lock(channel_mutex_);
-            if (sequence <= remote_sequence_) {
-#if CONFIG_SPUC_DIAG_2K2
-                diag2k2::g.udp_old.Hit(diag_arrival);
-#endif
-                ESP_LOGW(TAG, "Received duplicate/old audio sequence: %lu, last: %lu", sequence,
-                         remote_sequence_);
-                return;
-            }
-            if (sequence != remote_sequence_ + 1) {
-#if CONFIG_SPUC_DIAG_2K2
-                if (remote_sequence_ != 0)
-                    diag2k2::g.udp_jump.Hit(diag_arrival, sequence - remote_sequence_ - 1);
-#endif
-                ESP_LOGW(TAG, "Received audio packet with wrong sequence: %lu, expected: %lu",
-                         sequence, remote_sequence_ + 1);
+            packet = self->HandleUdpMessage(generation, probe, data);
+            if (packet != nullptr) {
+                sink = self->on_incoming_audio_;
             }
         }
-
-        const size_t decrypted_size = payload_len;
-        auto nonce = reinterpret_cast<const uint8_t*>(data.data());
-        auto encrypted = reinterpret_cast<const uint8_t*>(data.data() + kAudioHeaderSize);
-        auto packet = std::make_unique<AudioStreamPacket>();
-        packet->sample_rate = server_sample_rate_;
-        packet->frame_duration = server_frame_duration_;
-        packet->timestamp = timestamp;
-        packet->payload.resize(decrypted_size);
-        if (!CryptAesCtr(encrypted, decrypted_size, nonce,
-                         reinterpret_cast<uint8_t*>(packet->payload.data()))) {
-            ESP_LOGE(TAG, "Failed to decrypt audio data");
-            return;
-        }
-        {
-            std::lock_guard<std::mutex> lock(channel_mutex_);
-            if (sequence <= remote_sequence_) {
-                return;
-            }
-            remote_sequence_ = sequence;
-        }
-        last_incoming_time_ = std::chrono::steady_clock::now();
-        if (on_incoming_audio_ != nullptr) {
-            on_incoming_audio_(std::move(packet));
+        if (packet != nullptr && sink != nullptr) {
+            sink(std::move(packet));
         }
     });
 
@@ -721,6 +667,100 @@ bool MqttProtocol::IsAudioChannelOpened() const {
            (probe_channel_ == nullptr || !probe_channel_->probe.Failed());
 }
 
+// UDP receive task, only while rx_gate_ is open (see OpenAudioChannel()).
+std::unique_ptr<AudioStreamPacket> MqttProtocol::HandleUdpMessage(
+    uint64_t generation, const std::shared_ptr<ProbeChannel>& probe, const std::string& data) {
+    // Record/claim PONG reception before any channel-lock wait. ReceivePong
+    // checks the captured channel identity under that lock, including after
+    // close/reopen, so the audio generation gate must not precede it.
+    if (!data.empty() && static_cast<uint8_t>(data[0]) == 0x03) {
+        ReceivePong(probe, data);
+        return nullptr;
+    }
+    {
+        std::lock_guard<std::mutex> lock(channel_mutex_);
+        if (generation != channel_generation_) {
+            return nullptr;
+        }
+    }
+    /*
+     * UDP Encrypted OPUS Packet Format:
+     * |type 1u|flags 1u|payload_len 2u|ssrc 4u|timestamp 4u|sequence 4u|
+     * |payload payload_len|
+     */
+    constexpr size_t kAudioHeaderSize = 16;
+    if (data.size() < kAudioHeaderSize) {
+        ESP_LOGE(TAG, "Invalid audio packet size: %zu", data.size());
+        return nullptr;
+    }
+    if (static_cast<uint8_t>(data[0]) != 0x01) {
+        ESP_LOGE(TAG, "Invalid audio packet type: %x", static_cast<uint8_t>(data[0]));
+        return nullptr;
+    }
+    uint16_t payload_len = 0;
+    uint32_t timestamp = 0;
+    uint32_t sequence = 0;
+    memcpy(&payload_len, data.data() + 2, sizeof(payload_len));
+    memcpy(&timestamp, data.data() + 8, sizeof(timestamp));
+    memcpy(&sequence, data.data() + 12, sizeof(sequence));
+    payload_len = ntohs(payload_len);
+    timestamp = ntohl(timestamp);
+    sequence = ntohl(sequence);
+    if (data.size() != kAudioHeaderSize + payload_len) {
+        ESP_LOGE(TAG, "Audio payload length mismatch: header=%u, datagram=%zu",
+                 static_cast<unsigned>(payload_len), data.size() - kAudioHeaderSize);
+        return nullptr;
+    }
+#if CONFIG_SPUC_DIAG_2K2
+    diag2k2::Op diag_process(diag2k2::g.udp_process, true);
+    const int64_t diag_arrival = diag_process.start_us();
+    diag_rx_.Arrival(diag_arrival);
+#endif
+
+    {
+        std::lock_guard<std::mutex> lock(channel_mutex_);
+        if (sequence <= remote_sequence_) {
+#if CONFIG_SPUC_DIAG_2K2
+            diag2k2::g.udp_old.Hit(diag_arrival);
+#endif
+            ESP_LOGW(TAG, "Received duplicate/old audio sequence: %lu, last: %lu", sequence,
+                     remote_sequence_);
+            return nullptr;
+        }
+        if (sequence != remote_sequence_ + 1) {
+#if CONFIG_SPUC_DIAG_2K2
+            if (remote_sequence_ != 0)
+                diag2k2::g.udp_jump.Hit(diag_arrival, sequence - remote_sequence_ - 1);
+#endif
+            ESP_LOGW(TAG, "Received audio packet with wrong sequence: %lu, expected: %lu", sequence,
+                     remote_sequence_ + 1);
+        }
+    }
+
+    const size_t decrypted_size = payload_len;
+    auto nonce = reinterpret_cast<const uint8_t*>(data.data());
+    auto encrypted = reinterpret_cast<const uint8_t*>(data.data() + kAudioHeaderSize);
+    auto packet = std::make_unique<AudioStreamPacket>();
+    packet->sample_rate = server_sample_rate_;
+    packet->frame_duration = server_frame_duration_;
+    packet->timestamp = timestamp;
+    packet->payload.resize(decrypted_size);
+    if (!CryptAesCtr(encrypted, decrypted_size, nonce,
+                     reinterpret_cast<uint8_t*>(packet->payload.data()))) {
+        ESP_LOGE(TAG, "Failed to decrypt audio data");
+        return nullptr;
+    }
+    {
+        std::lock_guard<std::mutex> lock(channel_mutex_);
+        if (sequence <= remote_sequence_) {
+            return nullptr;
+        }
+        remote_sequence_ = sequence;
+    }
+    last_incoming_time_ = std::chrono::steady_clock::now();
+    return packet;
+}
+
 void MqttProtocol::ReceivePong(const std::shared_ptr<ProbeChannel>& channel,
                                const std::string& data) {
     if (channel == nullptr || data.size() != 32) {
@@ -772,6 +812,30 @@ void MqttProtocol::ArmProbeTimer(int64_t due) {
     }
     esp_timer_stop(probe_timer_);
     esp_timer_start_once(probe_timer_, std::max<int64_t>(1, due - esp_timer_get_time()));
+}
+
+// Main task. Stops the socket's receive task. Disconnect() never frees what a running receive
+// task uses; if one of its callbacks may still run (e.g. blocked in the sink), the socket is
+// kept in retired_udp_ until CallbacksQuiesced(), which bounds it to one generation.
+void MqttProtocol::ReleaseUdp(std::shared_ptr<Udp> udp) {
+    if (udp == nullptr) {
+        return;
+    }
+    udp->Disconnect();
+    if (!udp->CallbacksQuiesced()) {
+        ESP_LOGE(TAG, "UDP receive callback still running after disconnect");
+        // The running callback uses its own copy (taken at Connect()); dropping this one leaves
+        // nothing of the channel (gate, probe and its key) referenced once that callback returns.
+        udp->OnMessage(nullptr);
+        retired_udp_.push_back(std::move(udp));
+    }
+}
+
+// Main task. Drops the retired sockets whose callbacks are quiesced; true if none is left.
+bool MqttProtocol::RetiredUdpQuiesced() {
+    std::erase_if(retired_udp_,
+                  [](const std::shared_ptr<Udp>& udp) { return udp->CallbacksQuiesced(); });
+    return retired_udp_.empty();
 }
 
 void MqttProtocol::ProcessPending() {
