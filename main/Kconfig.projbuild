@@ -1485,6 +1485,22 @@ config SPUC_SHADOW_GATE
         and their timing are untouched, and Listening/Idle are never gated. No audio or text is
         stored. About 2.7 KB of PSRAM.
 
+config SPUC_TURN_DIAG
+    bool "SPuC (diagnostic): end-of-turn acoustic and protocol trace (observation only)"
+    depends on BOARD_TYPE_SPUC_S3_N16R8_DUALMIC_ST7789 && USE_AUDIO_PROCESSOR && SPUC_DIAG_2K2
+    default n
+    help
+        Observation only, off by default. Records per 100 ms bin the energy of m1, m2 and the
+        playback reference fed to the AFE, the energy of the AFE output and the ms of local
+        VAD, the uplink packets handed to the protocol and the TTS packets received; and, as
+        events, the control messages of the server (type, tts state, text LENGTHS only), the
+        goodbye, local state transitions, aborts, network errors and channel closes. The 2K.2
+        task prints the events (D2K2: td-ev) and, around every tts stop, STT, goodbye, end of
+        Speaking or network event, plus a control window every 10 s of Speaking, the bins from
+        -3 s to +1 s (td-snap, td-m1 ... td-up). No PCM, encoded audio or text is stored or
+        printed, and nothing that is captured, processed, sent or played changes. Independent of
+        SPUC_SHADOW_GATE. About 19 KB of PSRAM.
+
 config SPUC_MAIN_LVGL_NONBLOCKING
     bool "SPuC 2K.3: main task never waits long for the LVGL lock"
     depends on BOARD_TYPE_SPUC_S3_N16R8_DUALMIC_ST7789

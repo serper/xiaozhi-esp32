@@ -153,7 +153,9 @@ class ShadowGateContractTests(unittest.TestCase):
                                capture_output=True, text=True)
             if r.returncode != 0:
                 self.skipTest(f"base commit not available: {r.stderr.strip()}")
-            self.assertEqual(strip_flag(path.read_text()), r.stdout, rel)
+            # the turn diagnostic (independent flag) is stripped as well
+            text = strip_flag(strip_flag(path.read_text()), "CONFIG_SPUC_TURN_DIAG")
+            self.assertEqual(text, r.stdout, rel)
 
     def test_no_hook_between_afe_output_and_encoder(self):
         src = (ROOT / "main/audio/engines/afe_audio_engine.cc").read_text()

@@ -27,6 +27,9 @@
 #if CONFIG_SPUC_SHADOW_GATE
 #include "audio/shadow_gate.h"
 #endif
+#if CONFIG_SPUC_TURN_DIAG
+#include "audio/turn_diag.h"
+#endif
 
 #define TAG "AfeAudioEngine"
 
@@ -763,6 +766,10 @@ void AfeAudioEngine::ApplyPendingReset() {
     if (auto* sg = shadowgate::g_engine.load(std::memory_order_acquire))
         sg->OnAfeReset(esp_timer_get_time());
 #endif
+#if CONFIG_SPUC_TURN_DIAG
+    if (auto* td = turndiag::Get())
+        td->OnAfeReset(esp_timer_get_time());  // counted in the AFE bin, audio_afe task
+#endif
 #if CONFIG_SPUC_SCHED_DIAGNOSTICS
     reset_span.End();
 #endif
@@ -1076,6 +1083,15 @@ void AfeAudioEngine::HandleVoiceResult(const afe_fetch_result_t* result) {
         const int64_t sg_start = esp_timer_get_time();
         sg->OnChunk(sg_start, uint32_t(samples), result->vad_state == VAD_SPEECH);
         sg->RecordCost(uint32_t(esp_timer_get_time() - sg_start));
+    }
+#endif
+#if CONFIG_SPUC_TURN_DIAG
+    // Observation only, after the frames were handed to the encoder: energy of the AFE output
+    // (read, never kept) and the local VAD per 100 ms bin. audio_afe task only.
+    if (auto* td = turndiag::Get()) {
+        const int64_t td_start = esp_timer_get_time();
+        td->OnAfeOutput(td_start, result->data, samples, result->vad_state == VAD_SPEECH);
+        td->afe_cost.Record(uint32_t(esp_timer_get_time() - td_start));
     }
 #endif
 }

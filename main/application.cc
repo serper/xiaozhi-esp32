@@ -27,6 +27,9 @@
 #if CONFIG_SPUC_DIAG_2K6
 #include "audio/diag_2k6.h"
 #endif
+#if CONFIG_SPUC_TURN_DIAG
+#include "audio/turn_diag.h"
+#endif
 
 #include <driver/gpio.h>
 #include <esp_log.h>
@@ -37,6 +40,47 @@
 #include <limits>
 
 #define TAG "Application"
+#if CONFIG_SPUC_TURN_DIAG
+
+namespace {
+// Control-message task (OnIncomingJson): classify one server message for the turn diagnostic.
+// Only the type, the tts state and text LENGTHS are recorded, never the text.
+void TurnDiagJson(const char* type, const cJSON* root, DeviceState state) {
+    const int64_t now = esp_timer_get_time();
+    const uint8_t st = uint8_t(state);
+    auto text_len = [root]() -> uint16_t {
+        auto text = cJSON_GetObjectItem(root, "text");
+        return cJSON_IsString(text) ? uint16_t(std::min<size_t>(strlen(text->valuestring), 0xFFFF))
+                                    : 0;
+    };
+    if (strcmp(type, "tts") == 0) {
+        auto s = cJSON_GetObjectItem(root, "state");
+        const char* v = cJSON_IsString(s) ? s->valuestring : "";
+        if (strcmp(v, "start") == 0)
+            turndiag::OnCtrl(now, turndiag::kTtsStart, 0, st);
+        else if (strcmp(v, "stop") == 0)
+            turndiag::OnCtrl(now, turndiag::kTtsStop, 0, st);
+        else if (strcmp(v, "sentence_start") == 0)
+            turndiag::OnCtrl(now, turndiag::kSentence, text_len(), st);
+        else
+            turndiag::OnCtrl(now, turndiag::kTtsOther, 0, st);
+    } else if (strcmp(type, "stt") == 0) {
+        turndiag::OnCtrl(now, turndiag::kStt, text_len(), st);
+    } else if (strcmp(type, "llm") == 0) {
+        turndiag::OnCtrl(now, turndiag::kLlm, 0, st);
+    } else if (strcmp(type, "mcp") == 0) {
+        turndiag::OnCtrl(now, turndiag::kMcp, 0, st);
+    } else {
+        const uint16_t code = strcmp(type, "notify") == 0   ? 1
+                              : strcmp(type, "system") == 0 ? 2
+                              : strcmp(type, "alert") == 0  ? 3
+                              : strcmp(type, "custom") == 0 ? 4
+                                                            : 0;
+        turndiag::OnCtrl(now, turndiag::kJsonOther, code, st);
+    }
+}
+}  // namespace
+#endif
 
 #if CONFIG_SPUC_MAIN_LVGL_UI_CONTENT
 // 2K.5: session screen writes go to the screen model (never the LVGL lock), followed by a
@@ -184,6 +228,12 @@ void Application::Initialize() {
         }
     }
 
+#if CONFIG_SPUC_TURN_DIAG
+    // The local event ring of the turn diagnostic belongs to this task: Initialize() and Run()
+    // execute in the same task (main.cc). Other tasks that change the state (activation, Wi-Fi
+    // portal) are created later and are only recorded as "foreign".
+    turndiag::SetLocalOwner(xTaskGetCurrentTaskHandle());
+#endif
     // Add state change listeners
     state_machine_.AddStateChangeListener([this](DeviceState old_state, DeviceState new_state) {
 #if CONFIG_SPUC_DIAG_2K6
@@ -193,6 +243,15 @@ void Application::Initialize() {
 #endif
 #if CONFIG_SPUC_SHADOW_GATE
         shadowgate::SetSpeaking(new_state == kDeviceStateSpeaking);
+#endif
+#if CONFIG_SPUC_TURN_DIAG
+        {
+            // listening_mode_ belongs to the main task: read it only there (a transition made by
+            // another task, e.g. activation, must not read it concurrently).
+            const void* td_task = xTaskGetCurrentTaskHandle();
+            turndiag::OnState(td_task, esp_timer_get_time(), uint8_t(old_state), uint8_t(new_state),
+                              turndiag::LocalOwner(td_task) ? uint8_t(listening_mode_) : 0);
+        }
 #endif
 #if CONFIG_SPUC_BARGEIN_DIAG
         {
@@ -303,6 +362,10 @@ void Application::Run() {
         auto bits = xEventGroupWaitBits(event_group_, ALL_EVENTS, pdTRUE, pdFALSE, portMAX_DELAY);
 
         if (bits & MAIN_EVENT_ERROR) {
+#if CONFIG_SPUC_TURN_DIAG
+            turndiag::OnLocal(xTaskGetCurrentTaskHandle(), esp_timer_get_time(),
+                              turndiag::kNetError);
+#endif
             if (GetDeviceState() == kDeviceStateNotifying) {
                 StopNotification();
             }
@@ -361,7 +424,15 @@ void Application::Run() {
 
         if (bits & MAIN_EVENT_SEND_AUDIO) {
             while (auto packet = audio_service_.PopPacketFromSendQueue()) {
+#if CONFIG_SPUC_TURN_DIAG
+                const size_t td_bytes = packet->payload.size();
+                const bool td_proto = protocol_ != nullptr;
+#endif
                 if (protocol_ && !protocol_->SendAudio(std::move(packet))) {
+#if CONFIG_SPUC_TURN_DIAG
+                    if (auto* td = turndiag::Get())
+                        td->OnSend(esp_timer_get_time(), td_bytes, false);
+#endif
                     // Drop the remaining packets. Leaving them in the queue would
                     // stall the Opus codec task (it waits for queue space), which in
                     // turn deadlocks the whole audio input pipeline, as no new
@@ -370,6 +441,10 @@ void Application::Run() {
                         ;
                     break;
                 }
+#if CONFIG_SPUC_TURN_DIAG
+                if (auto* td = turndiag::Get())
+                    td->OnSend(esp_timer_get_time(), td_bytes, td_proto);
+#endif
             }
         }
 
@@ -457,6 +532,10 @@ void Application::HandleNetworkDisconnectedEvent() {
     }
     switch (session_close::OnNetworkDisconnected(state, protocol_ != nullptr)) {
         case session_close::DisconnectAction::CloseChannel:
+#if CONFIG_SPUC_TURN_DIAG
+            turndiag::OnLocal(xTaskGetCurrentTaskHandle(), esp_timer_get_time(),
+                              turndiag::kNetDown);
+#endif
             ESP_LOGI(TAG, "Closing audio channel due to network disconnection");
             protocol_->CloseAudioChannel();
             break;
@@ -711,6 +790,9 @@ void Application::InitializeProtocol() {
     });
 
     protocol_->OnIncomingAudio([this](std::unique_ptr<AudioStreamPacket> packet) {
+#if CONFIG_SPUC_TURN_DIAG
+        turndiag::OnRx(xTaskGetCurrentTaskHandle(), esp_timer_get_time(), packet->payload.size());
+#endif
         if (GetDeviceState() == kDeviceStateSpeaking) {
             audio_service_.PushPacketToDecodeQueue(std::move(packet));
         }
@@ -788,6 +870,9 @@ void Application::InitializeProtocol() {
             ESP_LOGW(TAG, "Incoming JSON message has no type");
             return;
         }
+#if CONFIG_SPUC_TURN_DIAG
+        TurnDiagJson(type->valuestring, root, GetDeviceState());
+#endif
         if (strcmp(type->valuestring, "notify") == 0) {
             auto audio_url = cJSON_GetObjectItem(root, "audio_url");
             if (!cJSON_IsString(audio_url) || audio_url->valuestring[0] == '\0') {
@@ -1883,6 +1968,10 @@ void Application::AbortSpeaking(AbortReason reason) {
     ESP_LOGI(TAG, "Abort speaking");
 #if CONFIG_SPUC_BARGEIN_DIAG
     bargein::RecordEvent(esp_timer_get_time(), bargein::kAbort, uint16_t(reason));
+#endif
+#if CONFIG_SPUC_TURN_DIAG
+    turndiag::OnLocal(xTaskGetCurrentTaskHandle(), esp_timer_get_time(), turndiag::kAbort,
+                      uint16_t(reason));
 #endif
     aborted_ = true;
     if (protocol_) {

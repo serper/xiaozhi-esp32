@@ -8,6 +8,9 @@
 #if CONFIG_SPUC_SHADOW_GATE
 #include "audio/shadow_gate.h"
 #endif
+#if CONFIG_SPUC_TURN_DIAG
+#include "audio/turn_diag.h"
+#endif
 
 #include "config.h"
 #if CONFIG_SPUC_ASYNC_CAPTURE
@@ -464,6 +467,15 @@ bool DualMicI2sAudioCodec::StageBlock() {
 #if CONFIG_SPUC_SHADOW_GATE
             // Observation only: time of the last loud reference block fed to the AFE.
             shadowgate::OnReferenceBlock(reference_.data(), spuc::kBlockFrames, pending_end_us_);
+#endif
+#if CONFIG_SPUC_TURN_DIAG
+            // Observation only: energy of the m1/m2/reference block the AFE receives.
+            if (auto* td = turndiag::Get()) {
+                const int64_t td_start = esp_timer_get_time();
+                td->OnInputBlock(pending_mics_.data(), reference_.data(), spuc::kBlockFrames,
+                                 pending_end_us_);
+                td->input_cost.Record(uint32_t(esp_timer_get_time() - td_start));
+            }
 #endif
 
 #if CONFIG_SPUC_ASYNC_CAPTURE

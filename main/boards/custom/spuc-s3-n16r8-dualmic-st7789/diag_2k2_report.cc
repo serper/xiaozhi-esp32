@@ -41,6 +41,13 @@
 
 #include "audio/shadow_gate.h"
 #endif
+#if CONFIG_SPUC_TURN_DIAG
+#include <esp_timer.h>
+
+#include <new>
+
+#include "audio/turn_diag.h"
+#endif
 
 namespace diag2k2 {
 namespace {
@@ -625,6 +632,64 @@ __attribute__((noinline)) void Report() {
 }
 }  // namespace sg
 #endif
+#if CONFIG_SPUC_TURN_DIAG
+// Turn diagnostic (observation only): the buffers and the reporter state live in PSRAM;
+// producers ignore them until they are published. Only this task formats and prints.
+namespace td {
+struct Storage {
+    turndiag::State state;
+    turndiag::Reporter reporter;
+};
+Storage* storage = nullptr;  // reporter task only (after Start)
+long udp_hwm_min = -1;       // lowest udp_receive high-water mark seen since boot
+
+void Start() {
+    if (storage != nullptr)
+        return;
+    void* mem = heap_caps_calloc(1, sizeof(Storage), MALLOC_CAP_SPIRAM);
+    if (mem == nullptr) {
+        ESP_LOGE(kTag, "turn diag disabled: no PSRAM for %u B", unsigned(sizeof(Storage)));
+        return;
+    }
+    storage = new (mem) Storage();
+    turndiag::g_td.store(&storage->state, std::memory_order_release);
+    ESP_LOGI(kTag,
+             "turn diag: %u B in PSRAM (state %u, reporter %u), bins %lu x %lu ms, window "
+             "-%lu/+%lu bins, merge %lu ms, control every %lu ms",
+             unsigned(sizeof(Storage)), unsigned(sizeof(turndiag::State)),
+             unsigned(sizeof(turndiag::Reporter)), UL(turndiag::kBins), UL(turndiag::kBinUs / 1000),
+             UL(turndiag::kPreBins), UL(turndiag::kPostBins), UL(turndiag::kMergeUs / 1000),
+             UL(turndiag::kControlEveryUs / 1000));
+}
+
+__attribute__((noinline)) void Report() {
+    if (storage == nullptr)
+        return;
+#if CONFIG_SPUC_AFE_RECOVERY_EPISODE
+    // Stack high-water marks (bytes never used) of the transport tasks this diagnostic adds work
+    // to, from the snapshot PutCpu() took in this report (no extra stack scan). udp_receive is
+    // created per audio channel: n >= 2 means two receive tasks alive at the same time.
+    long udp = -1, mqtt = -1;
+    unsigned udp_n = 0;
+    for (UBaseType_t i = 0; i < status_count; ++i) {
+        const long h = long(statuses[i].usStackHighWaterMark);
+        if (strcmp(statuses[i].pcTaskName, "udp_receive") == 0) {
+            ++udp_n;
+            if (udp < 0 || h < udp)
+                udp = h;
+        } else if (strcmp(statuses[i].pcTaskName, "mqtt_task") == 0) {
+            mqtt = h;
+        }
+    }
+    if (udp >= 0 && (udp_hwm_min < 0 || udp < udp_hwm_min))
+        udp_hwm_min = udp;
+    ESP_LOGI(kTag, "td-hwm udp=%ld/%ld n=%u mqtt=%ld", udp, udp_hwm_min, udp_n, mqtt);
+#endif
+    storage->reporter.Run(storage->state, esp_timer_get_time(),
+                          [](const char* text) { ESP_LOGI(kTag, "%s", text); });
+}
+}  // namespace td
+#endif
 
 void Report(int64_t window_start_us) {
     const int64_t now = NowUs();
@@ -715,6 +780,9 @@ void Report(int64_t window_start_us) {
 #if CONFIG_SPUC_SHADOW_GATE
     sg::Report();
 #endif
+#if CONFIG_SPUC_TURN_DIAG
+    td::Report();
+#endif
 #if CONFIG_SPUC_DIAG_2K6
     diag2k6::Poll();
     diag2k6::Report(line, sizeof(line));
@@ -789,6 +857,9 @@ void StartReporter() {
 #endif
 #if CONFIG_SPUC_SHADOW_GATE
     sg::Start();  // producers ignore the engine until it is published here
+#endif
+#if CONFIG_SPUC_TURN_DIAG
+    td::Start();  // producers ignore the buffers until they are published here
 #endif
 #if CONFIG_SPUC_BARGEIN_DIAG_REPORTER_CORE1
     // Evaluation option (default off): same priority 0, pinned to core 1.

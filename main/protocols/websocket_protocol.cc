@@ -9,6 +9,11 @@
 #include <cJSON.h>
 #include <cstring>
 #include "assets/lang_config.h"
+#if CONFIG_SPUC_TURN_DIAG
+#include <esp_timer.h>
+
+#include "audio/turn_diag.h"
+#endif
 
 #define TAG "WS"
 
@@ -171,6 +176,9 @@ bool WebsocketProtocol::OpenAudioChannel() {
 
     websocket_->OnDisconnected([this]() {
         ESP_LOGI(TAG, "Websocket disconnected");
+#if CONFIG_SPUC_TURN_DIAG
+        turndiag::MarkClose(esp_timer_get_time(), turndiag::kCloseWsDown);
+#endif
         if (on_audio_channel_closed_ != nullptr) {
             on_audio_channel_closed_();
         }

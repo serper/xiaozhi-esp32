@@ -12,6 +12,11 @@
 #include <cstring>
 #include <system_error>
 #include "assets/lang_config.h"
+#if CONFIG_SPUC_TURN_DIAG
+#include <esp_timer.h>
+
+#include "audio/turn_diag.h"
+#endif
 #if CONFIG_SPUC_DIAG_2K2
 #include "audio/diag_2k2.h"
 #endif
@@ -110,6 +115,9 @@ bool MqttProtocol::StartMqttClient(bool report_error) {
     mqtt_->SetKeepAlive(keepalive_interval);
 
     mqtt_->OnDisconnected([this]() {
+#if CONFIG_SPUC_TURN_DIAG
+        turndiag::MarkBrokerDown(esp_timer_get_time());
+#endif
         if (on_disconnected_ != nullptr) {
             on_disconnected_();
         }
@@ -144,6 +152,13 @@ bool MqttProtocol::StartMqttClient(bool report_error) {
             auto session_id = cJSON_GetObjectItem(root, "session_id");
             ESP_LOGI(TAG, "Received goodbye message, session_id: %s",
                      cJSON_IsString(session_id) ? session_id->valuestring : "null");
+#if CONFIG_SPUC_TURN_DIAG
+            // Same task as OnIncomingJson. The session id is not read here (session_id_ is also
+            // written by the main task): a matching goodbye shows as the close mark kind=2 and
+            // the transition to Idle that follow it.
+            turndiag::OnCtrl(esp_timer_get_time(), turndiag::kGoodbye, 0,
+                             uint8_t(Application::GetInstance().GetDeviceState()));
+#endif
             if (cJSON_IsString(session_id) && session_id_ == session_id->valuestring) {
                 auto alive = alive_;  // Capture alive flag
                 Application::GetInstance().Schedule([this, alive]() {
@@ -291,6 +306,10 @@ void MqttProtocol::CloseAudioChannel(bool send_goodbye) {
         SendText(message);
     }
 
+#if CONFIG_SPUC_TURN_DIAG
+    turndiag::MarkClose(esp_timer_get_time(),
+                        send_goodbye ? turndiag::kCloseLocal : turndiag::kCloseNoBye);
+#endif
     if (on_audio_channel_closed_ != nullptr) {
         on_audio_channel_closed_();
     }
