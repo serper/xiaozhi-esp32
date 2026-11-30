@@ -5,6 +5,9 @@
 #if CONFIG_SPUC_DIAG_2K2
 #include "audio/diag_2k2.h"
 #endif
+#if CONFIG_SPUC_SHADOW_GATE
+#include "audio/shadow_gate.h"
+#endif
 
 #include "config.h"
 #if CONFIG_SPUC_ASYNC_CAPTURE
@@ -457,6 +460,10 @@ bool DualMicI2sAudioCodec::StageBlock() {
             }
 #if CONFIG_SPUC_BARGEIN_DIAG
             BargeinBlock(uint32_t(bargein_missing));
+#endif
+#if CONFIG_SPUC_SHADOW_GATE
+            // Observation only: time of the last loud reference block fed to the AFE.
+            shadowgate::OnReferenceBlock(reference_.data(), spuc::kBlockFrames, pending_end_us_);
 #endif
 
 #if CONFIG_SPUC_ASYNC_CAPTURE

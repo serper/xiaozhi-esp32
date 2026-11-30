@@ -1470,6 +1470,21 @@ config SPUC_BARGEIN_DIAG_REPORTER_CORE1
         The bi-xc line prints the core at the start and end of every estimate, so both
         placements can be compared physically; neither is assumed to be better.
 
+config SPUC_SHADOW_GATE
+    bool "SPuC (diagnostic): shadow uplink gate during Speaking (observation only)"
+    depends on BOARD_TYPE_SPUC_S3_N16R8_DUALMIC_ST7789 && USE_AUDIO_PROCESSOR && SPUC_DIAG_2K2
+    default n
+    help
+        Observation only, off by default. While the device is Speaking, simulates the decisions
+        of an uplink gate "local VAD persistence + pre-roll" (persistence 300 ms, 500 ms, and
+        500 ms with 96 ms VAD gaps bridged; 600 ms of VAD off closes; simulated delay line of
+        at most 720 ms) and reports them through the 2K.2 task (D2K2: sg / sg-ev lines): runs,
+        openings, coverage of the start, simulated delay and its recovery, closings, audio
+        discontinuities and the age of the last loud playback-reference block. Nothing that is
+        sent changes: the PCM handed to Opus, the queues, the packets, their sequence numbers
+        and their timing are untouched, and Listening/Idle are never gated. No audio or text is
+        stored. About 2.7 KB of PSRAM.
+
 config SPUC_MAIN_LVGL_NONBLOCKING
     bool "SPuC 2K.3: main task never waits long for the LVGL lock"
     depends on BOARD_TYPE_SPUC_S3_N16R8_DUALMIC_ST7789

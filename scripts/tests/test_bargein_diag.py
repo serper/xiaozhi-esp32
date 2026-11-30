@@ -186,7 +186,8 @@ class BargeinContractTests(unittest.TestCase):
         engine = (ROOT / "main/audio/engines/afe_audio_engine.cc").read_text()
         hv = engine[engine.index("void AfeAudioEngine::HandleVoiceResult"):]
         hv = hv[:hv.index("\n}\n")]
-        block = hv[hv.index("#if CONFIG_SPUC_BARGEIN_DIAG"):hv.index("#endif")]
+        start = hv.index("#if CONFIG_SPUC_BARGEIN_DIAG")
+        block = hv[start:hv.index("#endif", start)]
         self.assertIn("bargein::OnFetch(", block)
         # raw_data is only tested for presence, never dereferenced or passed on
         self.assertIn("result->raw_data != nullptr", block)

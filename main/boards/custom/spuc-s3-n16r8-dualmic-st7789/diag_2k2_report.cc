@@ -36,6 +36,11 @@
 #include "audio/bargein_diag.h"
 #include "device_state.h"
 #endif
+#if CONFIG_SPUC_SHADOW_GATE
+#include <new>
+
+#include "audio/shadow_gate.h"
+#endif
 
 namespace diag2k2 {
 namespace {
@@ -559,6 +564,67 @@ void Start() {
 }
 }  // namespace bi
 #endif
+#if CONFIG_SPUC_SHADOW_GATE
+// Shadow uplink gate (observation only): cumulative counters and the decision events of the last
+// window. The engine lives in PSRAM; producers ignore it until it is published.
+namespace sg {
+constexpr size_t kMaxEventsPerReport = 24;
+
+void Start() {
+    if (shadowgate::g_engine.load() != nullptr)
+        return;
+    void* mem = heap_caps_calloc(1, sizeof(shadowgate::Engine), MALLOC_CAP_SPIRAM);
+    if (mem == nullptr) {
+        ESP_LOGE(kTag, "shadow gate disabled: no PSRAM for %u B",
+                 unsigned(sizeof(shadowgate::Engine)));
+        return;
+    }
+    shadowgate::g_engine.store(new (mem) shadowgate::Engine(), std::memory_order_release);
+    ESP_LOGI(kTag,
+             "shadow gate: %u B in PSRAM, persist %u/%u/%u ms, bridge %u/%u/%u ms, close %lu ms, "
+             "max delay %lu frames x %lu ms, lead %lu ms, ref >= %d peak hold %lu ms",
+             unsigned(sizeof(shadowgate::Engine)), shadowgate::kPolicy[0].persist_ms,
+             shadowgate::kPolicy[1].persist_ms, shadowgate::kPolicy[2].persist_ms,
+             shadowgate::kPolicy[0].bridge_ms, shadowgate::kPolicy[1].bridge_ms,
+             shadowgate::kPolicy[2].bridge_ms, UL(shadowgate::kCloseMs),
+             UL(shadowgate::kMaxDelayFrames), UL(shadowgate::kFrameMs),
+             UL(shadowgate::kOnsetLeadMs), shadowgate::kRefPeak, UL(shadowgate::kRefHoldMs));
+}
+
+__attribute__((noinline)) void Report() {
+    auto* e = shadowgate::g_engine.load(std::memory_order_acquire);
+    if (e == nullptr)
+        return;
+    const auto& c = e->counters();
+    auto ld = [](const std::atomic<uint32_t>& a) { return UL(a.load(std::memory_order_relaxed)); };
+    Begin("sg");
+    Put(" spk=%d spk_ms=%lu ref_ms=%lu vad_ms=%lu runs=%lu disc=%lu starts=%lu chunks=%lu "
+        "frames=%lu drop=%lu cost=%lu/%lu/%lu",
+        shadowgate::g_speaking.load(std::memory_order_relaxed) ? 1 : 0, ld(c.speaking_ms),
+        ld(c.ref_ms), ld(c.vad_ms), ld(c.runs), ld(c.disc), ld(c.speak_starts), ld(c.chunks),
+        ld(c.frames), UL(e->events().dropped()), ld(c.hook_n), ld(c.hook_sum_us),
+        ld(c.hook_max_us));
+    // per policy: opens/open_ms/uncovered/lost_frames/max_delay/closes_vad/closes_state/
+    // delay_cleared/delay_clear_max_ms/dropped_frames
+    for (size_t i = 0; i < shadowgate::kPolicies; ++i) {
+        const auto& p = c.p[i];
+        Put(" p%u=%lu/%lu/%lu/%lu/%lu/%lu/%lu/%lu/%lu/%lu", unsigned(i), ld(p.opens), ld(p.open_ms),
+            ld(p.uncovered), ld(p.lost_frames), ld(p.max_lag), ld(p.closes_vad), ld(p.closes_state),
+            ld(p.lag_cleared), ld(p.lag_clear_max_ms), ld(p.dropped));
+    }
+    Flush();
+    shadowgate::Event ev;
+    for (size_t n = 0; n < kMaxEventsPerReport && e->events().Pop(ev); ++n) {
+        Begin("sg-ev");
+        Put(" t=%lld k=%s p=%d a=%lu b=%lu c=%u l=%u d=%lu f=%u r=%u", (long long)ev.t_us,
+            shadowgate::KindName(ev.kind), ev.policy == shadowgate::kNoPolicy ? -1 : int(ev.policy),
+            UL(ev.a), UL(ev.b), unsigned(ev.c), unsigned(ev.l), UL(ev.d), unsigned(ev.flags),
+            unsigned(ev.reason));
+        Flush();
+    }
+}
+}  // namespace sg
+#endif
 
 void Report(int64_t window_start_us) {
     const int64_t now = NowUs();
@@ -646,6 +712,9 @@ void Report(int64_t window_start_us) {
 #if CONFIG_SPUC_BARGEIN_DIAG
     bi::Report(window_start_us);
 #endif
+#if CONFIG_SPUC_SHADOW_GATE
+    sg::Report();
+#endif
 #if CONFIG_SPUC_DIAG_2K6
     diag2k6::Poll();
     diag2k6::Report(line, sizeof(line));
@@ -717,6 +786,9 @@ void StartReporter() {
     }
 #if CONFIG_SPUC_BARGEIN_DIAG
     bi::Start();  // before the reporter and before any producer sees the buffers
+#endif
+#if CONFIG_SPUC_SHADOW_GATE
+    sg::Start();  // producers ignore the engine until it is published here
 #endif
 #if CONFIG_SPUC_BARGEIN_DIAG_REPORTER_CORE1
     // Evaluation option (default off): same priority 0, pinned to core 1.

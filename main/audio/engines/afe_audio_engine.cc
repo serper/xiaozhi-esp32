@@ -24,6 +24,9 @@
 #if CONFIG_SPUC_BARGEIN_DIAG
 #include "audio/bargein_diag.h"
 #endif
+#if CONFIG_SPUC_SHADOW_GATE
+#include "audio/shadow_gate.h"
+#endif
 
 #define TAG "AfeAudioEngine"
 
@@ -755,6 +758,11 @@ void AfeAudioEngine::ApplyPendingReset() {
 #if CONFIG_SPUC_DIAG_2K2
     diag_reset.End();
 #endif
+#if CONFIG_SPUC_SHADOW_GATE
+    // A served reset (session change or P4 episode) is an audio discontinuity for the shadow gate.
+    if (auto* sg = shadowgate::g_engine.load(std::memory_order_acquire))
+        sg->OnAfeReset(esp_timer_get_time());
+#endif
 #if CONFIG_SPUC_SCHED_DIAGNOSTICS
     reset_span.End();
 #endif
@@ -1009,6 +1017,10 @@ void AfeAudioEngine::HandleWakeWordResult(const afe_fetch_result_t* result) {
 void AfeAudioEngine::HandleVoiceResult(const afe_fetch_result_t* result) {
     if (output_reset_pending_.exchange(false)) {
         output_buffer_.clear();
+#if CONFIG_SPUC_SHADOW_GATE
+        if (auto* sg = shadowgate::g_engine.load(std::memory_order_acquire))
+            sg->OnOutputReset();  // frame boundaries restart with the real output buffer
+#endif
     }
 #if CONFIG_SPUC_BARGEIN_DIAG
     {
@@ -1057,6 +1069,15 @@ void AfeAudioEngine::HandleVoiceResult(const afe_fetch_result_t* result) {
             output_buffer_.erase(output_buffer_.begin(), output_buffer_.begin() + frame_samples_);
         }
     }
+#if CONFIG_SPUC_SHADOW_GATE
+    // Observation only, after the frames were handed to the encoder: same VAD and sample count
+    // as the uplink stream. audio_afe task only.
+    if (auto* sg = shadowgate::g_engine.load(std::memory_order_acquire)) {
+        const int64_t sg_start = esp_timer_get_time();
+        sg->OnChunk(sg_start, uint32_t(samples), result->vad_state == VAD_SPEECH);
+        sg->RecordCost(uint32_t(esp_timer_get_time() - sg_start));
+    }
+#endif
 }
 
 void AfeAudioEngine::OutputRawAudio(const std::vector<int16_t>& data) {

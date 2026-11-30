@@ -21,6 +21,9 @@
 #if CONFIG_SPUC_BARGEIN_DIAG
 #include "audio/bargein_diag.h"
 #endif
+#if CONFIG_SPUC_SHADOW_GATE
+#include "audio/shadow_gate.h"
+#endif
 #if CONFIG_SPUC_DIAG_2K6
 #include "audio/diag_2k6.h"
 #endif
@@ -187,6 +190,9 @@ void Application::Initialize() {
         // Reset-origin context for the 2K.6b capture trigger (diagnostic only). Runs inside
         // TransitionTo(), before any reset request of the new state can be made.
         diag2k6::OnDeviceState(static_cast<int>(old_state), static_cast<int>(new_state));
+#endif
+#if CONFIG_SPUC_SHADOW_GATE
+        shadowgate::SetSpeaking(new_state == kDeviceStateSpeaking);
 #endif
 #if CONFIG_SPUC_BARGEIN_DIAG
         {
